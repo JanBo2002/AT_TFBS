@@ -1,0 +1,71 @@
+{
+  "schema_version": "1.0",
+  "name": "N1E_01_eval_aliens_shades_middle",
+  "description": "Inference only: the checkpoints of 01_basic_0p1cdo (seed 13), 01_basic_0p1cdo_seed14 and 01_basic_0p1cdo_seed15 on the test set of N1 (all random, aliens and shades), same four evaluations. nur_random is the original test set and must reproduce the original AUPRC (metrics.json: bruecke_zum_original). Middle set, split v1. Nothing is trained.",
+  "reference": "01_basic_0p1cdo",
+  "workflow": {
+    "factory": "ablation.workflows:supervised",
+    "params": {}
+  },
+  "data": {
+    "factory": "ablation.providers:human301",
+    "params": {}
+  },
+  "predictor": {
+    "factory": "ablation.builders:maa",
+    "params": {
+      "sequence_length": 256,
+      "embed_channels": 64,
+      "encoder_channels": [
+        80,
+        96,
+        128
+      ],
+      "bottleneck_length": 64,
+      "motif_kernels": [
+        9,
+        12
+      ],
+      "transformer_heads": 4,
+      "transformer_ffn": 256,
+      "dropout": 0.1,
+      "activation": "relu",
+      "classification_readout": "center",
+      "regression_nonnegative": true,
+      "channel_dropout": 0.1
+    }
+  },
+  "fitting": {
+    "factory": "ablation.fitting:reuse_checkpoint",
+    "params": {
+      "source_configs": {
+        "13": "01_basic_0p1cdo",
+        "14": "01_basic_0p1cdo_seed14",
+        "15": "01_basic_0p1cdo_seed15"
+      }
+    }
+  },
+  "inference": {
+    "factory": "ablation.inference:fixed_views",
+    "params": {
+      "eval_crops": "multi",
+      "eval_rc": true,
+      "negative_variant": "ras"
+    }
+  },
+  "analyses": [],
+  "seeds": [
+    13,
+    14,
+    15
+  ],
+  "train_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "test_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "task_profile": "middle"
+}

@@ -1,0 +1,88 @@
+{
+  "schema_version": "1.0",
+  "name": "R03_R01_crop128_middle",
+  "description": "As R01_A33_eval_range_middle (training shift +/-8, eval_crops 'range'), but 128-bp crops with 32 bottleneck tokens of 4 bp instead of 256 bp with 64 tokens. Training crop starts 78..94; evaluation crops 78/86/87/94, i.e. the summit distances of R01 (8/0/-1/-8 bp from the read centre). Middle TF profile.",
+  "reference": "R01_A33_eval_range_middle",
+  "workflow": {
+    "factory": "ablation.workflows:supervised",
+    "params": {}
+  },
+  "data": {
+    "factory": "ablation.providers:human301",
+    "params": {}
+  },
+  "predictor": {
+    "factory": "ablation.builders:maa",
+    "params": {
+      "sequence_length": 128,
+      "embed_channels": 64,
+      "encoder_channels": [
+        80,
+        96,
+        128
+      ],
+      "bottleneck_length": 32,
+      "motif_kernels": [
+        9,
+        12
+      ],
+      "transformer_heads": 4,
+      "transformer_ffn": 256,
+      "dropout": 0.1,
+      "activation": "relu",
+      "classification_readout": "center",
+      "regression_nonnegative": true,
+      "channel_dropout": 0.1
+    }
+  },
+  "fitting": {
+    "factory": "ablation.fitting:baseline",
+    "params": {
+      "epochs": 100,
+      "batch_size": 88,
+      "num_workers": 4,
+      "eval_batch_size": 128,
+      "negatives_per_positive": 10,
+      "hard_negative_fraction": 0.0,
+      "hard_negative_start_epoch": 6,
+      "hard_negative_refresh": 5,
+      "learning_rate": 0.0003,
+      "min_learning_rate": 1e-06,
+      "weight_decay": 0.0001,
+      "adam_beta1": 0.9,
+      "adam_beta2": 0.999,
+      "adam_eps": 1e-08,
+      "gradient_clip": 1.0,
+      "patience": 10,
+      "min_delta": 0.0001,
+      "min_checkpoint_epoch": 1,
+      "amp": true,
+      "reverse_complement_probability": 0.5,
+      "checkpoint_objective": "auto",
+      "threshold_strategy": "val-mcc",
+      "classification_threshold": 0.5,
+      "train_shift_max": 8,
+      "eval_crops": "range"
+    }
+  },
+  "inference": {
+    "factory": "ablation.inference:fixed_views",
+    "params": {
+      "eval_crops": "range",
+      "eval_rc": true
+    }
+  },
+  "analyses": [],
+  "seeds": [
+    13
+  ],
+  "train_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "test_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "task_profile": "middle"
+}
