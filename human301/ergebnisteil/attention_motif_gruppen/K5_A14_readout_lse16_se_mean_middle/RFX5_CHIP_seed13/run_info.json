@@ -1,0 +1,64 @@
+{
+  "config": "K5_A14_readout_lse16_se_mean_middle",
+  "tf": "RFX5",
+  "train_assay": "CHIP",
+  "test_assay": "CHIP",
+  "seed": 13,
+  "layout": "MMTTM",
+  "sequence_length": 256,
+  "crop_start": 22,
+  "strand_of_input": "forward",
+  "tokens": 64,
+  "bp_per_token": 4.0,
+  "min_share_shown": 0.5,
+  "pwm": {
+    "tf": "RFX5",
+    "liste": "GHTS",
+    "matrix_id": "M0005",
+    "datei": "/data/projects/SFB_A03/jan/AT_TFBS/human301/pwms_ranked10/RFX5/GHTS/selected/01_RFX5_GHTS_M0005.pwm",
+    "sha256": "6d8c520c96f795e5d8994311931e90f6ec504824269f72c43038fe4ff150d53f",
+    "kopf": "RFX5.FL@AFS.GFPIVT@scaly-wheat-chinchilla+slimy-copper-dane@Halle.Dimont@Motif_1_w20_astrained",
+    "breite": 20,
+    "selected_order": 1,
+    "mex_overall_rank": "4",
+    "rank_motif_id": "RFX5.FL@AFS.GFPIVT@scaly-wheat-chinchilla+slimy-copper-dane@Halle.Dimont@Motif_1_w20_astrained",
+    "gegenstrang_korrelation": -0.029347878504852556
+  },
+  "threshold": {
+    "score": 6.8573,
+    "p_ziel": 0.0001,
+    "p_exakt": 9.999273970606737e-05,
+    "hinweis": "",
+    "hintergrund": "uniform 0.25",
+    "raster": 0.0001,
+    "zufallsrate_fenster": 0.04629313909305399,
+    "fensterlaenge": 256
+  },
+  "groups": {
+    "kand_y_box": {
+      "n_used": 24,
+      "n_available": 24
+    },
+    "mit_xbox_links": {
+      "n_used": 140,
+      "n_available": 140
+    },
+    "mit_xbox_rechts": {
+      "n_used": 62,
+      "n_available": 62
+    },
+    "ohne_xbox": {
+      "n_used": 202,
+      "n_available": 202
+    }
+  },
+  "hinweise": [],
+  "group_file": {
+    "path": "/data/projects/SFB_A03/jan/AT_TFBS/human301/ergebnisteil/gruppen/RFX5_CHIP_gruppen_zweite_xbox.tsv",
+    "copy": "gruppen.tsv",
+    "sha256": "153abdba1d0e0a169f984eee74012ba7b8bbb8e361366eea0a45c46857a3c47d",
+    "hit_position_checked": "strang and treffermitte equal to this run's own scan",
+    "comparison": "group_comparison.csv: alphabetically first minus second group",
+    "received_profile": "per sequence, mean attention a key gets from all queries at least 3 tokens away"
+  }
+}

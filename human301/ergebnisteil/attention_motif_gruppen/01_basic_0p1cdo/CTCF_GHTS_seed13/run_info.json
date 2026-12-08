@@ -1,0 +1,56 @@
+{
+  "config": "01_basic_0p1cdo",
+  "tf": "CTCF",
+  "train_assay": "GHTS",
+  "test_assay": "GHTS",
+  "seed": 13,
+  "layout": "MMTTM",
+  "sequence_length": 256,
+  "crop_start": 22,
+  "strand_of_input": "forward",
+  "tokens": 64,
+  "bp_per_token": 4.0,
+  "min_share_shown": 0.5,
+  "pwm": {
+    "tf": "CTCF",
+    "liste": "GHTS",
+    "matrix_id": "M0022",
+    "datei": "/data/projects/SFB_A03/jan/AT_TFBS/human301/pwms_ranked10/CTCF/GHTS/selected/01_CTCF_GHTS_M0022.pwm",
+    "sha256": "1f35f952dd54cf01c847e73f4a80d5131cd9a28e17ca7254ec00468d8dc5f15f",
+    "kopf": "CTCF.NA@AFS.Lys@sleepy-white-antelope@HughesLab.Homer@1000_fa_homer_minw3_maxw_40_Motif1",
+    "breite": 39,
+    "selected_order": 1,
+    "mex_overall_rank": "1",
+    "rank_motif_id": "CTCF.NA@AFS.Lys@sleepy-white-antelope@HughesLab.Homer@1000_fa_homer_minw3_maxw_40_Motif1",
+    "gegenstrang_korrelation": 0.10470236702885694
+  },
+  "threshold": {
+    "score": 5.1954,
+    "p_ziel": 0.0001,
+    "p_exakt": 9.999978897483775e-05,
+    "hinweis": "",
+    "hintergrund": "uniform 0.25",
+    "raster": 0.0001,
+    "zufallsrate_fenster": 0.04266518341826464,
+    "fensterlaenge": 256
+  },
+  "groups": {
+    "kern_mit_teilmotiv": {
+      "n_used": 1720,
+      "n_available": 1720
+    },
+    "kern_ohne_teilmotiv": {
+      "n_used": 1720,
+      "n_available": 1720
+    }
+  },
+  "hinweise": [],
+  "group_file": {
+    "path": "/data/projects/SFB_A03/jan/AT_TFBS/human301/ergebnisteil/gruppen/CTCF_GHTS_gruppen_teilmotiv.tsv",
+    "copy": "gruppen.tsv",
+    "sha256": "a13c45276dccfb0a853a0e83c39ee0f0b05ae170644dd991dd85995cf3e058f7",
+    "hit_position_checked": "strang and treffermitte equal to this run's own scan",
+    "comparison": "group_comparison.csv: alphabetically first minus second group",
+    "received_profile": "per sequence, mean attention a key gets from all queries at least 3 tokens away"
+  }
+}
