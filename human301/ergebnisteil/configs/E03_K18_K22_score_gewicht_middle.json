@@ -1,0 +1,15 @@
+{
+  "name": "E03_K18_K22_score_gewicht_middle",
+  "art": "score_kombination",
+  "beschreibung": "Reine Auswertung auf den gespeicherten Scores von E01, keine neue Inferenz: feineres Raster für den Anteil von K22 (B) und Wahl des Gewichts per Leave-one-TF-out, getrennt je Richtung, Auswertungs-ID und Variante.",
+  "modell_a": "K18_K15_deep_supervision0p3_middle",
+  "modell_b": "K22_K20_no_shades_middle",
+  "seed": 13,
+  "varianten": ["rang", "z"],
+  "anteile_b": [0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.75, 0.9, 1],
+  "hauptanteil_b": null,
+  "auswertungen": ["standard", "nur_random"],
+  "fehlende_laeufe": "abbruch",
+  "gewichtswahl": "leave_one_tf_out",
+  "pruefen_gegen": {"definition": "E01_K18_K22_score_mittel_middle", "anteile_b": [0, 0.25, 0.5, 0.75, 1], "toleranz": 1e-6}
+}

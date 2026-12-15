@@ -20,10 +20,12 @@ import socket
 import sys
 import tempfile
 import time
+import warnings
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Literal, Protocol
 
 import numpy as np
@@ -43,7 +45,7 @@ from data import STORED_LENGTH, evaluation_crop_starts, human301_crop_range, loa
 from model import HumanTFBindingModel, ModelConfig, count_parameters
 from data import config_split_variant
 
-SCRIPT_VERSION = '5.8.0-block-b-certified-code'
+SCRIPT_VERSION = '5.18.0-two-heads'
 
 
 # Configuration loading and extension points
@@ -306,6 +308,7 @@ class RunRecorder:
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=False)
         self.started = time.perf_counter()
+        FP32_NACHGERECHNET.clear()
         self.meta = dict(context_metadata, status="running", started_at=now())
         self.base = {k:v for k,v in self.meta.items() if k in COLUMNS}
         self.base.update(schema_version=SCHEMA_VERSION, included_in_summary=False)
@@ -457,7 +460,9 @@ class RunRecorder:
                     row[f"train_{name}"]=best_history[f"train_{name}"]
         row.update(self.meta.get("run_metrics", {}))
         self.record("run", **row)
-        self.update(status=status,error=error,finished_at=row["finished_at"],total_wall_s=row["total_wall_s"])
+        recomputed = {"fp32_neu_gerechnet": json.loads(json.dumps(FP32_NACHGERECHNET))} if FP32_NACHGERECHNET else {}
+        self.update(status=status,error=error,finished_at=row["finished_at"],total_wall_s=row["total_wall_s"],
+                    **recomputed)
 
 
 def metadata(config, code_hash, run_id, tf, train_assay, seed, train_cache):
@@ -655,10 +660,38 @@ def compute_multitask_loss(
         # Already weighted by the model (e.g. the PWM-track target); only
         # present for training-length inputs, so evaluation totals are unchanged.
         total = total + auxiliary.to(total.dtype)
+    auxiliary_logit = outputs.get("auxiliary_logit")
+    if auxiliary_logit is not None:
+        # Deep supervision: the classification loss of an auxiliary head (training mode only).
+        total = total + outputs["auxiliary_logit_weight"] * classification_criterion(
+            auxiliary_logit, labels).to(total.dtype)
+    random_head = getattr(classification_criterion, "random_head", None)
+    random_logit = outputs.get("random_classification_logit")
+    counts = {}
+    if random_head is not None and random_logit is not None:
+        # Second head (Y01), training steps only: its loss counts positives and random negatives, aliens and
+        # shades are masked. Mean over the counted sequences, pos_weight = random negatives per positive.
+        # With weight 0 nothing is added, so the total and every gradient are those of the run without the head.
+        types = batch.get("neg_type")
+        if types is None:
+            raise ValueError("random_head: the batch carries no negative types (neg_type)")
+        positive = types == 0
+        random_negative = types == random_head["random_code"]
+        if bool((positive != (labels > 0.5)).any()) or bool(((types < 0) | (types > 3)).any()):
+            raise ValueError("random_head: a sequence has no valid negative type (0 positives, 1-3 negatives)")
+        counted = positive | random_negative
+        random_loss = (F.binary_cross_entropy_with_logits(random_logit[counted], labels[counted],
+                                                          pos_weight=random_head["pos_weight"])
+                       if bool(counted.any()) else random_logit.new_zeros(()))
+        if random_head["weight"] > 0:
+            total = total + random_head["weight"] * random_loss.to(total.dtype)
+        counts = {"random_head": random_loss.detach(), "random_head_positive": int(positive.sum()),
+                  "random_head_negative": int(random_negative.sum()), "random_head_masked": int((~counted).sum())}
     return total, {
         "classification": classification_loss.detach(),
         "regression": regression_loss.detach(),
         "total": total.detach(),
+        **counts,
     }
 
 def safe_correlation(function, y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -849,6 +882,12 @@ def finalize_profile_accumulator(accumulator: dict[str, float]) -> dict[str, flo
     }
 
 
+# Further checkpoint rules (D14, fitting.params.checkpoint_extra_objectives): objective -> (evaluation_id, better).
+# They only read the validation of each epoch up to the stop; training, early stopping, the main checkpoint,
+# its threshold and the standard evaluation stay unchanged.
+CHECKPOINT_EXTRA_OBJECTIVES = {"val_loss": ("ckpt_val_loss", "min"), "val_auroc": ("ckpt_val_auroc", "max")}
+
+
 def validation_selection_score(
     result: EpochResult,
     task_mode: TaskMode,
@@ -917,17 +956,56 @@ class EpochResult:
     full_regression_predictions: np.ndarray
 
 
+FULL_RANGE_CROP_LENGTH = 256  # multi/all are defined for 256-bp crops (starts 0/22/23/45 and 0..45)
+
+
+def human301_evaluation_crops(mode, length, train_shift_max, eval_shift_max=None):
+    """Crop starts of the Human301 evaluation views, and the shift used by eval_crops 'range' (else None).
+
+    'range' takes the first start, the two middle starts and the last start of the training crop range
+    human301_crop_range(shift, length) with shift = eval_shift_max, by default train_shift_max; starts
+    outside that range are dropped. At 256 bp this gives 0/22/23/45 (= multi) at +/-23, 14/22/23/30 at
+    +/-8 and 22 (= center) at 0. Up to shift 22 every crop length gives the same summit distances to the
+    read centre (+s, 0, -1, -s; only 0 at shift 0). multi and all exist for 256-bp crops only: at other
+    lengths their outer crops leave the trained shifts (at 128 bp the summit would lie 86/87 bp from the
+    read centre, outside the window).
+    """
+    length = int(length)
+    last = STORED_LENGTH - length
+    center = last // 2
+    if mode == "range":
+        shift = train_shift_max if eval_shift_max is None else eval_shift_max
+        if type(train_shift_max) is not int or train_shift_max < 0:
+            raise ValueError("eval_crops 'range' needs the nonnegative integer train_shift_max of the training run")
+        if type(shift) is not int or shift < 0:
+            raise ValueError("eval_shift_max must be a nonnegative integer")
+        if shift > train_shift_max:
+            raise ValueError(f"eval_shift_max {shift} exceeds train_shift_max {train_shift_max}: "
+                             "evaluation crops would lie outside the training range")
+        low, high = human301_crop_range(shift, length)
+        return tuple(start for start in sorted({low, center, last - center, high}) if low <= start <= high), shift
+    if eval_shift_max is not None:
+        raise ValueError("eval_shift_max applies to eval_crops 'range' only")
+    if mode in ("multi", "all") and length != FULL_RANGE_CROP_LENGTH:
+        raise ValueError(f"eval_crops '{mode}' is defined for {FULL_RANGE_CROP_LENGTH}-bp crops only: at {length} bp "
+                         f"its outer crops put the summit up to {last - center} bp from the read centre, "
+                         "outside the training range. Use 'range' or 'center'.")
+    return evaluation_crop_starts(STORED_LENGTH, length, mode), None
+
+
 def classification_forward(
     model: HumanTFBindingModel,
     sequence: torch.Tensor,
     center_indices: torch.Tensor,
-    eval_crops: str = "multi",
+    eval_crops: str | tuple[int, ...] = "multi",
     eval_rc: bool = True,
 ) -> dict[str, torch.Tensor]:
     if sequence.shape[-1] != STORED_LENGTH:
         return model(sequence, center_indices)
     length = model.config.sequence_length
-    starts = evaluation_crop_starts(STORED_LENGTH, length, eval_crops)
+    # A crop mode, or the starts resolved by human301_evaluation_crops() (eval_crops 'range').
+    starts = (evaluation_crop_starts(STORED_LENGTH, length, eval_crops) if isinstance(eval_crops, str)
+              else tuple(int(start) for start in eval_crops))
     centers = torch.full((sequence.shape[0],), length // 2, dtype=torch.long, device=sequence.device)
     scores = []
     for start in starts:
@@ -944,16 +1022,83 @@ def classification_forward(
     }
 
 
+# Windows of the current run whose evaluation was recomputed in fp32 (NaN update). RunRecorder resets the
+# counter for each run and writes it to run.json only when it is not empty; collect turns it into the
+# abweichung column. Phases: validierung (per epoch), mining (hard negatives), auswertung (all other evaluations).
+FP32_NACHGERECHNET: dict[str, dict[str, Any]] = {}
+FP32_PHASEN = {"validierung": "Validierung", "mining": "Hard-Negative-Mining", "auswertung": "Endauswertung und Test"}
+
+
+def note_fp32(phase: str, windows: int, epoch: int | None = None) -> None:
+    if not windows:
+        return
+    entry = FP32_NACHGERECHNET.setdefault(phase, {"fenster": 0, "epochen": []})
+    entry["fenster"] += int(windows)
+    if epoch is not None and int(epoch) not in entry["epochen"]:
+        entry["epochen"].append(int(epoch))
+
+
+def fp32_deviation_text(recomputed: dict[str, Any]) -> str:
+    parts = []
+    for phase, name in FP32_PHASEN.items():
+        entry = recomputed.get(phase)
+        if not entry:
+            continue
+        epochs = sorted(entry.get("epochen") or [])
+        where = (f" in {len(epochs)} Epoche{'' if len(epochs) == 1 else 'n'} ab Epoche {epochs[0]}" if epochs else "")
+        parts.append(f"{name} {entry['fenster']} Fenster{where}")
+    return "fp16-Überlauf in der Auswertung, in fp32 neu gerechnet: " + "; ".join(parts)
+
+
+def fp32_for_nonfinite(model, batch, outputs, eval_crops, eval_rc):
+    """Recompute in fp32 only the windows whose fp16 prediction is not finite (evaluation only).
+
+    In evaluation the normalization divides by its running statistics instead of the batch statistics, so a rare
+    window can exceed the fp16 range there although training stays far below it. Windows with a finite prediction
+    keep their values; without a non-finite prediction the outputs are returned unchanged.
+    """
+    probabilities = outputs.get("classification_probability")
+    if probabilities is None:
+        probabilities = torch.sigmoid(outputs["classification_logit"].float())
+    bad = ~torch.isfinite(probabilities)
+    if not bool(bad.any()):
+        return outputs, 0
+    rows = torch.nonzero(bad, as_tuple=True)[0]
+    with torch.autocast(device_type=batch["sequence"].device.type, enabled=False):
+        redo = classification_forward(model, batch["sequence"][rows], batch["center_index"][rows], eval_crops, eval_rc)
+    merged = dict(outputs)
+    for key, value in outputs.items():
+        if key in redo and isinstance(value, torch.Tensor) and value.ndim and value.shape[0] == bad.shape[0]:
+            value = value.float() if value.dtype in (torch.float16, torch.bfloat16) else value.clone()
+            value[rows] = redo[key].to(value.dtype)
+            merged[key] = value
+    check = merged.get("classification_probability")
+    if check is None:
+        check = torch.sigmoid(merged["classification_logit"].float())
+    if not bool(torch.isfinite(check).all()):
+        raise ValueError(f"Error: {int((~torch.isfinite(check)).sum())} Vorhersage(n) auch in fp32 nicht endlich "
+                         "(kein fp16-Überlauf, sondern nicht-endliche Gewichte oder Statistiken)")
+    return merged, int(rows.numel())
+
+
 @torch.inference_mode()
-def score_training_negatives(model, loader, device, eval_crops, eval_rc, use_amp=False):
+def score_training_negatives(model, loader, device, eval_crops, eval_rc, use_amp=False, fp32_epoch=None):
     """Return scores in the training-negative pool order; no validation/test access."""
     model.eval()
     scores = []
+    redone_total = 0
     for raw_batch in loader:
         batch = move_batch_to_device(raw_batch, device)
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
             outputs = classification_forward(model, batch["sequence"], batch["center_index"], eval_crops, eval_rc)
+        if use_amp:
+            outputs, redone = fp32_for_nonfinite(model, batch, outputs, eval_crops, eval_rc)
+            redone_total += redone
         scores.append(outputs["classification_probability"].cpu().numpy())
+    if redone_total:
+        note_fp32("mining", redone_total, fp32_epoch)
+        print(f"  Hinweis: fp16-Überlauf beim Hard-Negative-Mining; {redone_total} Fenster in fp32 neu gerechnet",
+              flush=True)
     return np.concatenate(scores)
 
 
@@ -969,13 +1114,17 @@ def run_epoch(
     gradient_clip: float,
     classification_threshold: float = 0.5,
     collect_full_profiles: bool = False,
-    eval_crops: str = "multi",
+    eval_crops: str | tuple[int, ...] = "multi",
     eval_rc: bool = True,
+    after_step: Any = None,
+    fp32_phase: str = "auswertung",
+    fp32_epoch: int | None = None,
 ) -> EpochResult:
     training = optimizer is not None
     model.train(training)
     loss_sums = {"classification": 0.0, "regression": 0.0, "total": 0.0}
     sample_count = 0
+    fp32_windows = 0
     labels_all: list[np.ndarray] = []
     probabilities_all: list[np.ndarray] = []
     targets_all: list[np.ndarray] = []
@@ -989,6 +1138,7 @@ def run_epoch(
     profile_stats_all = new_profile_accumulator()
     profile_stats_positive = new_profile_accumulator()
     profile_stats_negative = new_profile_accumulator()
+    random_head_stats = None
 
     amp_device_type = "cuda" if device.type == "cuda" else "cpu"
     context = torch.enable_grad if training else torch.no_grad
@@ -1014,6 +1164,20 @@ def run_epoch(
                     training_config,
                 )
 
+            if not training and use_amp:
+                # fp16 overflow in evaluation only: recompute the affected windows in fp32, keep all others.
+                outputs, redone = fp32_for_nonfinite(model, batch, outputs, eval_crops, eval_rc)
+                if redone:
+                    fp32_windows += redone
+                    with torch.autocast(
+                        device_type=amp_device_type,
+                        dtype=torch.float16 if device.type == "cuda" else torch.bfloat16,
+                        enabled=use_amp,
+                    ):
+                        loss, components = compute_multitask_loss(
+                            outputs, batch, classification_criterion, training_config
+                        )
+
             if training:
                 if scaler is not None and scaler.is_enabled():
                     scaler.scale(loss).backward()
@@ -1025,10 +1189,26 @@ def run_epoch(
                     loss.backward()
                     nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
                     optimizer.step()
+                if after_step is not None:
+                    after_step()
 
             sample_count += batch_size
             for key in loss_sums:
                 loss_sums[key] += float(components[key]) * batch_size
+            if "random_head" in components:
+                # Y01: how many sequences stood in the loss of the random head, batch by batch
+                if random_head_stats is None:
+                    random_head_stats = {"loss": 0.0, "batches": 0, "positive": 0, "negative": 0, "masked": 0,
+                                         "negative_per_batch_min": None, "negative_per_batch_max": 0}
+                positives, negatives = components["random_head_positive"], components["random_head_negative"]
+                random_head_stats["loss"] += float(components["random_head"]) * (positives + negatives)
+                random_head_stats["batches"] += 1
+                random_head_stats["positive"] += positives
+                random_head_stats["negative"] += negatives
+                random_head_stats["masked"] += components["random_head_masked"]
+                low = random_head_stats["negative_per_batch_min"]
+                random_head_stats["negative_per_batch_min"] = negatives if low is None else min(low, negatives)
+                random_head_stats["negative_per_batch_max"] = max(random_head_stats["negative_per_batch_max"], negatives)
 
             probabilities = outputs.get("classification_probability")
             if probabilities is None:
@@ -1105,7 +1285,7 @@ def run_epoch(
     profile_all = finalize_profile_accumulator(profile_stats_all)
     profile_positive = finalize_profile_accumulator(profile_stats_positive)
     profile_negative = finalize_profile_accumulator(profile_stats_negative)
-    return EpochResult(
+    result = EpochResult(
         losses={key: value / max(1, sample_count) for key, value in loss_sums.items()},
         classification=classification_metrics(
             labels_np, probabilities_np, threshold=classification_threshold
@@ -1134,6 +1314,18 @@ def run_epoch(
         full_regression_targets=full_targets_np,
         full_regression_predictions=full_predictions_np,
     )
+    if random_head_stats is not None:
+        counted = random_head_stats["positive"] + random_head_stats["negative"]
+        random_head_stats["loss"] = random_head_stats["loss"] / max(1, counted)
+        random_head_stats["negative_per_batch_mean"] = random_head_stats["negative"] / max(1, random_head_stats["batches"])
+        result.random_head = random_head_stats
+    if fp32_windows:
+        result.fp32_windows = fp32_windows
+        note_fp32(fp32_phase, fp32_windows, fp32_epoch)
+        print(f"  Hinweis: fp16-Überlauf in der Auswertung ({fp32_phase}"
+              + (f", Epoche {fp32_epoch}" if fp32_epoch is not None else "")
+              + f"); {fp32_windows} Fenster in fp32 neu gerechnet", flush=True)
+    return result
 
 
 # Prediction files and figures
@@ -1733,9 +1925,46 @@ def model_config_from_args(args, sequence_length: int) -> ModelConfig:
     values["motif_kernels"] = tuple(getattr(args, "motif_kernels", ModelConfig.motif_kernels))
     values["encoder_channels"] = tuple(values["encoder_channels"])
     stages = values.get("pooling_stages", ModelConfig.pooling_stages)
-    if stages not in (1, 2):
-        raise ValueError("pooling_stages must be 1 or 2")
+    if stages not in (1, 2, 3):
+        raise ValueError("pooling_stages must be 1, 2 or 3")
     return ModelConfig(sequence_length=sequence_length, bottleneck_length=sequence_length // (2 ** stages), **values)
+
+
+
+class WeightAverage:
+    """Exponential moving average of all parameters and floating-point buffers (rmsbatch running statistics).
+
+    It only reads the live model: no random numbers, no change to the live weights or buffers, so the training of
+    the unaveraged weights stays exactly as without averaging. horizon_steps is the time constant in optimizer
+    steps; until it is reached the average is the plain mean over the steps so far (warm-up from the start).
+    """
+
+    def __init__(self, model, horizon_steps):
+        self.model = copy.deepcopy(model).eval()
+        for parameter in self.model.parameters():
+            parameter.requires_grad_(False)
+        self.horizon = max(1, int(horizon_steps))
+        self.steps = 0
+        self.pairs = None
+
+    @torch.no_grad()
+    def update(self, live):
+        if self.pairs is None:
+            averaged = list(self.model.parameters()) + list(self.model.buffers())
+            current = list(live.parameters()) + list(live.buffers())
+            if len(averaged) != len(current):
+                raise ValueError("Averaged and live model differ in their tensors")
+            self.pairs = ([(a, c) for a, c in zip(averaged, current) if a.is_floating_point()],
+                          [(a, c) for a, c in zip(averaged, current) if not a.is_floating_point()])
+        self.steps += 1
+        decay = min(1.0 - 1.0 / self.horizon, 1.0 - 1.0 / self.steps)
+        floating, other = self.pairs
+        if floating:
+            averaged, current = [a for a, _ in floating], [c.detach() for _, c in floating]
+            torch._foreach_mul_(averaged, decay)
+            torch._foreach_add_(averaged, current, alpha=1.0 - decay)
+        for a, c in other:
+            a.copy_(c)
 
 
 def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None) -> int:
@@ -1779,10 +2008,10 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
         fe_transform=args.fe_transform,
         rebuild=args.rebuild_cache,
     )
-    sequence_length, context_per_side = cache_geometry(cache)
-    if sequence_length != 256:
+    sequence_length, context_per_side = cache_geometry(cache, args.input_length)
+    if sequence_length != args.input_length:
         raise ValueError(
-            f"This requested architecture expects 256 bp, but the dataset contains {sequence_length} bp"
+            f"This requested architecture expects {args.input_length} bp, but the dataset contains {sequence_length} bp"
         )
     human301 = "split" in cache
     if human301:
@@ -1801,11 +2030,19 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
                   + ", ".join(overlaps) + ". The datasets remain unchanged.", file=sys.stderr)
         if type(args.train_shift_max) is not int or args.train_shift_max < 0:
             raise ValueError("train_shift_max must be a nonnegative integer (23 = full 0..45 crop range)")
-        crop_low, crop_high = human301_crop_range(args.train_shift_max)
-        print(f"Window geometry: 256 bp from 301 bp; crop starts {crop_low}..{crop_high}; "
-              f"shifts {crop_low - 22:+d}..{crop_high - 22:+d}; fresh uniform draw per access")
-        print(f"Evaluation: crops {evaluation_crop_starts(301, 256, args.eval_crops)}, reverse complement={args.eval_rc}; all samples")
+        crop_low, crop_high = human301_crop_range(args.train_shift_max, sequence_length)
+        eval_starts, eval_crop_shift = human301_evaluation_crops(
+            args.eval_crops, sequence_length, args.train_shift_max, args.eval_shift_max)
+        eval_views = eval_starts if args.eval_crops == "range" else args.eval_crops
+        print(f"Window geometry: {sequence_length} bp from 301 bp; crop starts {crop_low}..{crop_high}; "
+              f"shifts {crop_low - context_per_side:+d}..{crop_high - context_per_side:+d}; fresh uniform draw per access")
+        print(f"Evaluation: crops {eval_starts}"
+              + (f" (eval_crops 'range' at shift +/-{eval_crop_shift})" if eval_crop_shift is not None else "")
+              + f", reverse complement={args.eval_rc}; all samples")
     else:
+        if args.eval_crops == "range":
+            raise ValueError("eval_crops 'range' requires a Human301 cache")
+        eval_starts, eval_crop_shift, eval_views = None, None, args.eval_crops
         if args.train_shift_max < 0:
             raise ValueError("--train-shift-max must not be negative")
         if args.eval_shift_max is None:
@@ -1909,12 +2146,15 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
         shift_distribution=args.train_shift_distribution,
         seed=args.seed,
         training=True,
+        crop_length=sequence_length,
     )
     if human301:
         evaluation_shift = {
-            "mode": "fixed_crop_average", "crop_starts": list(evaluation_crop_starts(301, 256, args.eval_crops)),
+            "mode": "fixed_crop_average", "crop_starts": list(eval_starts),
             "reverse_complement": args.eval_rc, "aggregation": "mean_probability",
         }
+        if eval_crop_shift is not None:
+            evaluation_shift.update(crop_mode="range", shift_max=eval_crop_shift)
         val_dataset = TFBindingDataset(cache, splits["val"])
         test_dataset = TFBindingDataset(cache, splits["test"])
     else:
@@ -1937,10 +2177,77 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
         evaluation_shift["test_shifts"] = fixed_test_shifts.tolist()
         val_dataset = TFBindingDataset(cache, splits["val"], 0.0, fixed_shifts=fixed_val_shifts)
         test_dataset = TFBindingDataset(cache, splits["test"], 0.0, fixed_shifts=fixed_test_shifts)
-    train_sampler = CyclicBalancedNegativeSampler(
-        train_dataset, seed=args.seed, negatives_per_positive=args.negatives_per_positive,
-        batch_size=args.batch_size, hard_negative_fraction=args.hard_negative_fraction,
-    )
+    negative_mix = getattr(args, "negative_mix", None)
+    negatives_per_epoch = getattr(args, "negatives_per_epoch", None)
+    if negatives_per_epoch is not None:
+        # All negatives in every epoch (N2, N3). Imported here, not at module level: a task that loaded an
+        # older data.py keeps working.
+        from data import AllNegativesEpochSampler, validate_negative_types
+        if negatives_per_epoch != "all" or negative_mix is not None or args.hard_negative_fraction:
+            raise ValueError("negatives_per_epoch='all' does not combine with negative_mix or hard negatives")
+        types = validate_negative_types(cache)[splits["train"]] if "neg_type" in cache else None
+        restricted = getattr(args, "train_negative_types", None)
+        if restricted is not None and types is None:
+            raise ValueError("train_negative_types needs a training cache with negative types (data negative_variant)")
+        # the new argument only when it is set (K22): otherwise the call is the one of K20
+        train_sampler = AllNegativesEpochSampler(train_dataset, seed=args.seed,
+                                                 positives_per_batch=args.positives_per_batch, neg_types=types,
+                                                 **({} if restricted is None else {"negative_types": list(restricted)}))
+        # pos_weight = training negatives / training positives (positives and negatives count 1:1 as in 01);
+        # the recorded batch size is the mean (the batches differ by at most a few sequences)
+        args.negatives_per_positive = train_sampler.ratio
+        args.batch_size = int(round(float(train_sampler.batch_sizes.mean())))
+        described = train_sampler.description()
+        print("All negatives in every epoch: "
+              + ", ".join(f"{name} {count:,} ({described['ratio_by_type'][name]:.2f} per positive)"
+                          for name, count in described["train_negative_by_type"].items())
+              + f"; pos_weight {train_sampler.ratio:.4f}; batches of {described['batch_size_min']}-"
+              f"{described['batch_size_max']} with {train_sampler.per_batch} positives; "
+              f"{len(train_sampler):,} steps per epoch", flush=True)
+        if restricted is not None:
+            before = described["without_restriction"]
+            print("Training negatives restricted to " + ", ".join(described["train_negative_types"])
+                  + "; left out: " + (", ".join(f"{name} {count:,}" for name, count in
+                                                described["train_negative_excluded_by_type"].items()) or "nothing")
+                  + f"; pos_weight {described['pos_weight']:.4f} instead of {before['pos_weight']:.4f}; batches of "
+                  f"{described['batch_size_min']}-{described['batch_size_max']} instead of "
+                  f"{before['batch_size_min']}-{before['batch_size_max']}; validation and test unchanged", flush=True)
+            if recorder is not None:
+                recorder.update(train_negative_restriction={
+                    "train_negative_types": described["train_negative_types"],
+                    "train_negative_excluded_by_type": described["train_negative_excluded_by_type"],
+                    "pos_weight": described["pos_weight"], "pos_weight_without_restriction": before["pos_weight"],
+                    "batch_size_mean": described["batch_size_mean"],
+                    "batch_size_mean_without_restriction": before["batch_size_mean"],
+                    "batch_size_range": [described["batch_size_min"], described["batch_size_max"]],
+                    "batch_size_range_without_restriction": [before["batch_size_min"], before["batch_size_max"]],
+                    "train_negative": described["train_negative"],
+                    "train_negative_without_restriction": before["train_negative"]})
+    elif negative_mix is None:
+        train_sampler = CyclicBalancedNegativeSampler(
+            train_dataset, seed=args.seed, negatives_per_positive=args.negatives_per_positive,
+            batch_size=args.batch_size, hard_negative_fraction=args.hard_negative_fraction,
+        )
+    else:
+        # Typed negatives (N1): fixed counts per positive and epoch, each type cycled on its own; hard negatives
+        # (K21) are mined per type, so the counts per positive stay fixed.
+        # Imported here, not at module level: a task that loaded the previous data.py keeps working.
+        from data import CyclicTypedNegativeSampler, validate_negative_types
+        mining = {"hard_negative_fraction": args.hard_negative_fraction} if args.hard_negative_fraction else {}
+        train_sampler = CyclicTypedNegativeSampler(
+            train_dataset, validate_negative_types(cache)[splits["train"]], seed=args.seed,
+            negative_mix=negative_mix, batch_size=args.batch_size, **mining,
+        )
+        if train_sampler.k != args.negatives_per_positive:
+            raise ValueError("negatives_per_positive must equal the sum of negative_mix (it sets pos_weight)")
+        print("Negatives per positive and epoch: " + ", ".join(f"{count} {name}" for name, count in train_sampler.mix)
+              + f"; pos_weight {args.negatives_per_positive}; batch {args.batch_size} with "
+              f"{train_sampler.per_batch} positives; training pools "
+              + ", ".join(f"{name} {len(pool.positions):,}" for name, pool in train_sampler.pools.items()))
+        if train_sampler.hard_count:
+            print("Hard negatives per type and epoch (from epoch "
+                  f"{args.hard_negative_start_epoch}, refreshed every {args.hard_negative_refresh}): "
+                  + ", ".join(f"{name} {count:,}" for name, count in train_sampler.hard_by_type.items()), flush=True)
     required_epochs = train_sampler.min_epochs_for_positive_coverage
     if args.epochs < required_epochs:
         print(
@@ -1971,7 +2278,9 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
 
     mining_loader = None
     if train_sampler.hard_count:
-        mining_indices = splits["train"][train_sampler.pool.positions]
+        # typed sampler (K21): its own order, type by type; global sampler: pool.positions as before
+        positions = getattr(train_sampler, "mining_positions", None)
+        mining_indices = splits["train"][train_sampler.pool.positions if positions is None else positions]
         mining_dataset = TFBindingDataset(cache, mining_indices)
         mining_loader = make_loader(mining_dataset, args.eval_batch_size, False, args.num_workers, device)
 
@@ -1983,6 +2292,33 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
     # Weight the presented 1:k distribution, rather than the full 1:100 pool.
     pos_weight = torch.tensor(float(args.negatives_per_positive), dtype=torch.float32, device=device)
     classification_criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+    random_head_ratio, random_head_types = None, None
+    if getattr(model_config, "random_head", False):
+        # Second head (Y01). Imported here, as above for the sampler.
+        from data import NEGATIVE_TYPE_CODES, validate_negative_types
+        if getattr(args, "random_head_weight", None) is None:
+            raise ValueError("predictor random_head needs fitting.params.random_head_weight")
+        if args.task_mode != "classification":
+            raise ValueError("random_head needs task_mode classification")
+        if "neg_type" not in cache:
+            raise ValueError("random_head needs negative types in the training cache (data negative_variant)")
+        random_head_types = validate_negative_types(cache)
+        if negatives_per_epoch is not None:
+            random_head_ratio = train_sampler.ratio_by_type.get("random")
+        elif negative_mix is not None:
+            random_head_ratio = dict(train_sampler.mix).get("random")
+        else:
+            raise ValueError("random_head needs negatives_per_epoch='all' or negative_mix (negative types per batch)")
+        if not random_head_ratio:
+            raise ValueError("random_head: the training presents no random negatives")
+        train_dataset.neg_types = random_head_types
+        classification_criterion.random_head = {
+            "weight": float(args.random_head_weight), "random_code": int(NEGATIVE_TYPE_CODES["random"]),
+            "pos_weight": torch.tensor(float(random_head_ratio), dtype=torch.float32, device=device)}
+        print(f"Random head: loss on positives and random negatives only, weight {float(args.random_head_weight):g}, "
+              f"pos_weight {float(random_head_ratio):.4f}; checkpoint selection by the main head", flush=True)
+    elif getattr(args, "random_head_weight", None) is not None:
+        raise ValueError("random_head_weight needs predictor.params.random_head")
     training_config = TrainingConfig(
         task_mode=args.task_mode,
         regression_mode=args.regression_mode,
@@ -2018,6 +2354,26 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
     history: list[dict[str, Any]] = []
     best_score = -math.inf
     epochs_without_improvement = 0
+    averages, ema_description = {}, None
+    if getattr(args, "ema_epochs", None) is not None:
+        # EMA of the weights (K11): horizons in epochs, converted to optimizer steps of this TF/assay. The main
+        # horizon serves validation, checkpoint, threshold and test; the further horizons and the unaveraged weights
+        # of the selected epoch are evaluated afterwards as their own evaluations.
+        steps_per_epoch = len(train_loader)
+        horizons = {"ema": float(args.ema_epochs)}
+        horizons.update({f"ema_{float(h):g}": float(h) for h in getattr(args, "ema_extra_epochs", ())})
+        averages = {name: WeightAverage(model, round(h * steps_per_epoch)) for name, h in horizons.items()}
+        ema_description = {
+            "steps_per_epoch": steps_per_epoch,
+            "horizons_epochs": horizons, "horizons_steps": {n: a.horizon for n, a in averages.items()},
+            "warmup": "plain mean over the steps so far until the horizon is reached",
+            "normalization": "rmsbatch running statistics averaged with the same horizon as the weights",
+            "selection": "validation, checkpoint, threshold and test use the main horizon",
+            "variants": ["ohne_ema"] + [n for n in averages if n != "ema"],
+        }
+        print("EMA of weights and rmsbatch statistics: " + ", ".join(
+            f"{n} {horizons[n]:g} epochs = {a.horizon:,} steps" for n, a in averages.items())
+            + f" ({steps_per_epoch:,} steps per epoch); validation, checkpoint and test use 'ema'", flush=True)
 
     config_payload = {
         "script_version": SCRIPT_VERSION,
@@ -2050,12 +2406,46 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
             "distribution": args.train_shift_distribution,
             "redrawn_every_epoch": True,
             "redrawn_per_access": human301,
-            "crop_start_range_inclusive": list(human301_crop_range(args.train_shift_max)) if human301 else None,
-            "shift_range_inclusive": [human301_crop_range(args.train_shift_max)[0] - 22,
-                                      human301_crop_range(args.train_shift_max)[1] - 22] if human301 else None,
+            "crop_start_range_inclusive": list(human301_crop_range(args.train_shift_max, sequence_length)) if human301 else None,
+            "shift_range_inclusive": [human301_crop_range(args.train_shift_max, sequence_length)[0] - context_per_side,
+                                      human301_crop_range(args.train_shift_max, sequence_length)[1] - context_per_side] if human301 else None,
         },
         "evaluation_shift": evaluation_shift,
     }
+    if negative_mix is not None:
+        config_payload["class_counts"].update(
+            sampling_scope="typed_negatives", negative_mix=dict(train_sampler.mix),
+            train_negative_by_type={name: len(pool.positions) for name, pool in train_sampler.pools.items()})
+        if train_sampler.hard_count:
+            config_payload["class_counts"].update(hard_negative_by_type=dict(train_sampler.hard_by_type))
+    if negatives_per_epoch is not None:
+        config_payload["class_counts"].update(train_sampler.description())
+        # counts, ratios, batch sizes and pos_weight of this run, e.g. for a chart across TFs
+        with (output_dir / "sampling.json").open("wt", encoding="utf-8") as handle:
+            json.dump(config_payload["class_counts"], handle, indent=2, default=json_default)
+            handle.write("\n")
+    if ema_description is not None:
+        config_payload["ema"] = ema_description
+    if random_head_ratio is not None:
+        config_payload["random_head"] = {
+            "weight": float(args.random_head_weight), "pos_weight": float(random_head_ratio),
+            "loss": "BCE on positives and random negatives of the batch (aliens and shades masked), mean over them, "
+                    "added to the total loss with the weight; no deep supervision of its own",
+            "selection": "checkpoint and early stopping by the main head",
+            "threshold": "own threshold, threshold_strategy on positives and random negatives of the validation",
+            "evaluations": ["kopf_random", "kopf_random_nur_random", "kopf_random_nur_aliens", "kopf_random_nur_shades"],
+        }
+    extra_objectives = getattr(args, "checkpoint_extra_objectives", ())
+    extra_best: dict[str, dict[str, Any]] = {}
+    if extra_objectives:
+        config_payload["checkpoint_extra_objectives"] = {
+            "objectives": {o: CHECKPOINT_EXTRA_OBJECTIVES[o][0] for o in extra_objectives},
+            "val_loss": "total validation loss as printed per epoch (lower is better)",
+            "val_auroc": "validation AUROC (higher is better)",
+            "eligible_epochs": "from min_checkpoint_epoch up to the stop chosen by the main objective",
+            "ties": "the earlier epoch",
+            "evaluation": "own validation threshold and test as evaluations ckpt_val_loss / ckpt_val_auroc",
+        }
     with (output_dir / "configuration.json").open("wt", encoding="utf-8") as handle:
         json.dump(config_payload, handle, indent=2, default=json_default)
         handle.write("\n")
@@ -2068,7 +2458,8 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
         start_time = time.time()
         mining_started = time.perf_counter()
         if mining_loader is not None and epoch >= args.hard_negative_start_epoch and (epoch - args.hard_negative_start_epoch) % args.hard_negative_refresh == 0:
-            mining_scores = score_training_negatives(model, mining_loader, device, args.eval_crops, args.eval_rc, amp_enabled)
+            mining_scores = score_training_negatives(model, mining_loader, device, eval_views, args.eval_rc, amp_enabled,
+                                                     fp32_epoch=epoch)
             train_sampler.update_hard_negatives(mining_scores)
             print(f"Epoch {epoch:03d}: refreshed hard-negative candidates from training only")
         mining_seconds = time.perf_counter() - mining_started
@@ -2084,12 +2475,13 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
             scaler=scaler,
             use_amp=amp_enabled,
             gradient_clip=args.gradient_clip,
-            eval_crops=args.eval_crops, eval_rc=args.eval_rc,
+            eval_crops=eval_views, eval_rc=args.eval_rc,
+            **({"after_step": lambda: [average.update(model) for average in averages.values()]} if averages else {}),
         )
         train_seconds = time.perf_counter() - train_started
         val_started = time.perf_counter()
         val_result = run_epoch(
-            model,
+            averages["ema"].model if averages else model,
             val_loader,
             device,
             classification_criterion,
@@ -2098,7 +2490,8 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
             scaler=None,
             use_amp=amp_enabled,
             gradient_clip=args.gradient_clip,
-            eval_crops=args.eval_crops, eval_rc=args.eval_rc,
+            eval_crops=eval_views, eval_rc=args.eval_rc,
+            fp32_phase="validierung", fp32_epoch=epoch,
         )
         validation_seconds = time.perf_counter() - val_started
         print(f"  negatives seen={train_sampler.last_summary['negative_pool_coverage']:.1%}; "
@@ -2127,6 +2520,15 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
             "sampling": train_sampler.last_summary,
             "train_shift": train_dataset.shift_summary(),
         }
+        if getattr(val_result, "fp32_windows", 0):
+            row["fp32_neu_gerechnet"] = {"validierung": val_result.fp32_windows}
+        if getattr(train_result, "random_head", None) is not None:
+            # Y01: loss of the random head and the sequences that stood in it, over the batches of this epoch
+            row["random_head"] = train_result.random_head
+            print(f"  random head: loss={train_result.random_head['loss']:.6f}; negatives in its loss per batch "
+                  f"{train_result.random_head['negative_per_batch_min']}-{train_result.random_head['negative_per_batch_max']} "
+                  f"(mean {train_result.random_head['negative_per_batch_mean']:.1f}); masked "
+                  f"{train_result.random_head['masked']:,}")
         history.append(row)
         if recorder is not None:
             recorder.epoch(row)
@@ -2145,12 +2547,22 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
                 f"{args.min_checkpoint_epoch}; current checkpoint skipped"
             )
             continue
+        for objective in extra_objectives:
+            # D14: epoch with the lowest validation loss / highest validation AUROC among the eligible epochs up to
+            # the stop; the strict comparison keeps the earlier epoch on ties. Copies the weights, changes nothing.
+            better = CHECKPOINT_EXTRA_OBJECTIVES[objective][1]
+            value = float(val_result.losses["total"] if objective == "val_loss" else val_result.classification["auroc"])
+            best = extra_best.get(objective)
+            if math.isfinite(value) and (best is None or (value < best["value"] if better == "min" else
+                                                          value > best["value"])):
+                extra_best[objective] = {"value": value, "epoch": epoch, "state": {
+                    key: tensor.detach().to("cpu", copy=True) for key, tensor in model.state_dict().items()}}
         if score > best_score + args.min_delta:
             best_score = score
             epochs_without_improvement = 0
             torch.save(
                 {
-                    "model_state": model.state_dict(),
+                    "model_state": (averages["ema"].model if averages else model).state_dict(),
                     "script_version": SCRIPT_VERSION,
                     "cache_sha256": config_payload["cache_sha256"],
                     "model_config": asdict(model_config),
@@ -2158,6 +2570,10 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
                     "epoch": epoch,
                     "validation_score": score,
                     "checkpoint_objective": objective_used,
+                    **({"ema": ema_description,
+                        "ema_variants": {"ohne_ema": model.state_dict(),
+                                         **{n: a.model.state_dict() for n, a in averages.items() if n != "ema"}}}
+                       if averages else {}),
                 },
                 checkpoint_path,
             )
@@ -2188,7 +2604,7 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
         scaler=None,
         use_amp=amp_enabled,
         gradient_clip=args.gradient_clip,
-        eval_crops=args.eval_crops, eval_rc=args.eval_rc,
+        eval_crops=eval_views, eval_rc=args.eval_rc,
         classification_threshold=0.5,
     )
     if training_config.task_mode == "regression":
@@ -2221,10 +2637,130 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
         handle.write("\n")
     checkpoint["classification_threshold"] = classification_threshold
     checkpoint["evaluation_crop_mode"] = args.eval_crops
-    checkpoint["evaluation_crop_starts"] = list(evaluation_crop_starts(301, 256, args.eval_crops))
+    checkpoint["evaluation_crop_starts"] = (list(eval_starts) if eval_starts is not None
+                                            else list(evaluation_crop_starts(301, args.input_length, args.eval_crops)))
+    if eval_crop_shift is not None:
+        checkpoint["evaluation_shift_max"] = eval_crop_shift
     checkpoint["evaluation_reverse_complement"] = args.eval_rc
     checkpoint["negatives_per_positive"] = args.negatives_per_positive
+    if negatives_per_epoch is not None:
+        checkpoint["negatives_per_epoch"] = "all"
+        checkpoint["positives_per_batch"] = train_sampler.per_batch
+    if negative_mix is not None:
+        checkpoint["negative_mix"] = dict(train_sampler.mix)
+        if train_sampler.hard_count:
+            checkpoint["hard_negative_by_type"] = dict(train_sampler.hard_by_type)
     checkpoint["amp_enabled"] = amp_enabled
+    variants = checkpoint.pop("ema_variants", None)
+    if variants:
+        checkpoint["variants"] = {}
+        variant_model = copy.deepcopy(model)
+        for name, state in variants.items():
+            variant_model.load_state_dict(state)
+            variant_result = run_epoch(
+                variant_model, val_loader, device, classification_criterion, training_config,
+                optimizer=None, scaler=None, use_amp=amp_enabled, gradient_clip=args.gradient_clip,
+                eval_crops=eval_views, eval_rc=args.eval_rc, classification_threshold=0.5,
+            )
+            if training_config.task_mode == "regression":
+                variant_threshold = 0.5
+            else:
+                variant_threshold, _ = select_classification_threshold(
+                    variant_result.labels, variant_result.probabilities,
+                    strategy=args.threshold_strategy, fixed_threshold=args.classification_threshold)
+            variant_result.classification = classification_metrics(
+                variant_result.labels, variant_result.probabilities, threshold=variant_threshold)
+            write_predictions(output_dir / f"validation_predictions_{name}.tsv", variant_result, variant_threshold)
+            with (output_dir / f"validation_metrics_{name}.json").open("wt", encoding="utf-8") as handle:
+                json.dump(result_summary(variant_result), handle, indent=2, default=json_default)
+                handle.write("\n")
+            frozen_variant = {key: value for key, value in checkpoint.items() if key != "variants"}
+            frozen_variant.update(model_state=state, classification_threshold=variant_threshold, evaluation_id=name)
+            torch.save(frozen_variant, output_dir / f"model_for_prediction_{name}.pt")
+            checkpoint["variants"][name] = f"model_for_prediction_{name}.pt"
+            print(f"Variant {name} (epoch {checkpoint['epoch']}): validation AUPRC "
+                  f"{variant_result.classification.get('auprc', float('nan')):.6f}, threshold {variant_threshold:.6f}")
+    if extra_objectives:
+        checkpoint.setdefault("variants", {})
+        rule_model = copy.deepcopy(model)
+        for objective in extra_objectives:
+            name = CHECKPOINT_EXTRA_OBJECTIVES[objective][0]
+            best = extra_best.get(objective)
+            if best is None:
+                print(f"Error: {objective} was not finite in any eligible epoch; variant {name} is not evaluated",
+                      file=sys.stderr)
+                continue
+            rule_model.load_state_dict(best["state"])
+            variant_result = run_epoch(
+                rule_model, val_loader, device, classification_criterion, training_config,
+                optimizer=None, scaler=None, use_amp=amp_enabled, gradient_clip=args.gradient_clip,
+                eval_crops=eval_views, eval_rc=args.eval_rc, classification_threshold=0.5,
+            )
+            variant_threshold, _ = select_classification_threshold(
+                variant_result.labels, variant_result.probabilities,
+                strategy=args.threshold_strategy, fixed_threshold=args.classification_threshold)
+            variant_result.classification = classification_metrics(
+                variant_result.labels, variant_result.probabilities, threshold=variant_threshold)
+            write_predictions(output_dir / f"validation_predictions_{name}.tsv", variant_result, variant_threshold)
+            with (output_dir / f"validation_metrics_{name}.json").open("wt", encoding="utf-8") as handle:
+                json.dump(result_summary(variant_result), handle, indent=2, default=json_default)
+                handle.write("\n")
+            frozen_variant = {key: value for key, value in checkpoint.items() if key != "variants"}
+            frozen_variant.update(model_state=best["state"], classification_threshold=variant_threshold,
+                                  evaluation_id=name, epoch=best["epoch"], checkpoint_rule=objective,
+                                  checkpoint_objective=objective, validation_score=best["value"])
+            torch.save(frozen_variant, output_dir / f"model_for_prediction_{name}.pt")
+            checkpoint["variants"][name] = f"model_for_prediction_{name}.pt"
+            print(f"Variant {name} (epoch {best['epoch']}, {objective} {best['value']:.6f}): validation AUPRC "
+                  f"{variant_result.classification.get('auprc', float('nan')):.6f}, threshold {variant_threshold:.6f}")
+    if getattr(args, "train_negative_types", None) is not None:
+        checkpoint["train_negative_types"] = list(args.train_negative_types)
+    if random_head_ratio is not None:
+        # Second head (Y01) as its own evaluation "kopf_random": the weights of the selected checkpoint, read
+        # through the random head, with an own threshold from positives and random negatives of the validation.
+        random_code = classification_criterion.random_head["random_code"]
+        head_criterion = nn.BCEWithLogitsLoss(pos_weight=classification_criterion.random_head["pos_weight"])
+        model.active_head = "random"
+        try:
+            head_result = run_epoch(
+                model, val_loader, device, head_criterion, training_config,
+                optimizer=None, scaler=None, use_amp=amp_enabled, gradient_clip=args.gradient_clip,
+                eval_crops=eval_views, eval_rc=args.eval_rc, classification_threshold=0.5,
+            )
+        finally:
+            model.active_head = None
+        val_types = random_head_types[splits["val"]]
+        if (len(val_types) != len(head_result.labels) or np.any((val_types == 0) != (head_result.labels == 1))
+                or [str(s) for s in cache["sample_ids"][splits["val"]]] != list(head_result.sample_ids)):
+            raise ValueError("random_head: validation rows and negative types do not line up")
+        counted = (val_types == 0) | (val_types == random_code)
+        if np.unique(head_result.labels[counted]).size != 2:
+            raise ValueError("random_head: the validation needs positives and random negatives")
+        head_threshold, head_score = select_classification_threshold(
+            head_result.labels[counted], head_result.probabilities[counted],
+            strategy=args.threshold_strategy, fixed_threshold=args.classification_threshold)
+        head_result.classification = classification_metrics(
+            head_result.labels, head_result.probabilities, threshold=head_threshold)
+        write_predictions(output_dir / "validation_predictions_kopf_random.tsv", head_result, head_threshold)
+        with (output_dir / "validation_metrics_kopf_random.json").open("wt", encoding="utf-8") as handle:
+            json.dump({**result_summary(head_result),
+                       "positives_and_random_negatives": {
+                           "note": "the population of the threshold of this head",
+                           "sample_count": int(counted.sum()), "threshold_score": head_score,
+                           "classification": classification_metrics(
+                               head_result.labels[counted], head_result.probabilities[counted],
+                               threshold=head_threshold)}},
+                      handle, indent=2, default=json_default)
+            handle.write("\n")
+        frozen_variant = {key: value for key, value in checkpoint.items() if key != "variants"}
+        frozen_variant.update(model_state=checkpoint["model_state"], classification_threshold=head_threshold,
+                              evaluation_id="kopf_random", head="random",
+                              negatives_per_positive=float(random_head_ratio))
+        torch.save(frozen_variant, output_dir / "model_for_prediction_kopf_random.pt")
+        checkpoint.setdefault("variants", {})["kopf_random"] = "model_for_prediction_kopf_random.pt"
+        print(f"Random head (epoch {checkpoint['epoch']}): validation AUPRC on positives and random negatives "
+              f"{classification_metrics(head_result.labels[counted], head_result.probabilities[counted], threshold=head_threshold).get('auprc', float('nan')):.6f}, "
+              f"threshold {head_threshold:.6f}")
     torch.save(checkpoint, output_dir / "model_for_prediction.pt")
     if args.skip_test:
         print(f"Validation-only run completed; frozen model: {output_dir / 'model_for_prediction.pt'}")
@@ -2245,7 +2781,7 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
         scaler=None,
         use_amp=amp_enabled,
         gradient_clip=args.gradient_clip,
-        eval_crops=args.eval_crops, eval_rc=args.eval_rc,
+        eval_crops=eval_views, eval_rc=args.eval_rc,
         classification_threshold=classification_threshold,
         collect_full_profiles=collect_full_profiles,
     )
@@ -2415,12 +2951,83 @@ def train_command(args: argparse.Namespace, *, recorder=None, model_factory=None
 
 def baseline(context, data, **params):
     args = training_namespace()
+    negative_mix = params.pop("negative_mix", None)
+    negatives_per_epoch = params.pop("negatives_per_epoch", None)
+    positives_per_batch = params.pop("positives_per_batch", None)
+    ema_epochs = params.pop("ema_epochs", None)
+    ema_extra_epochs = params.pop("ema_extra_epochs", None)
+    train_negative_types = params.pop("train_negative_types", None)
+    random_head_weight = params.pop("random_head_weight", None)
+    if train_negative_types is not None:
+        if negatives_per_epoch != "all":
+            raise ValueError("train_negative_types only works with negatives_per_epoch='all'")
+        if (not isinstance(train_negative_types, list) or not train_negative_types
+                or len(set(map(str, train_negative_types))) != len(train_negative_types)
+                or any(name not in ("random", "aliens", "shades") for name in train_negative_types)):
+            raise ValueError("train_negative_types must be a non-empty list of distinct entries from "
+                             "random, aliens, shades")
+    wants_random_head = context.config["predictor"]["params"].get("random_head") is True
+    if random_head_weight is not None:
+        if (isinstance(random_head_weight, bool) or not isinstance(random_head_weight, (int, float))
+                or not math.isfinite(random_head_weight) or random_head_weight < 0):
+            raise ValueError("random_head_weight must be a nonnegative number")
+        if not wants_random_head:
+            raise ValueError("random_head_weight needs predictor.params.random_head true")
+    elif wants_random_head:
+        raise ValueError("predictor.params.random_head needs fitting.params.random_head_weight")
+    extra_objectives = params.pop("checkpoint_extra_objectives", None)
+    if extra_objectives is not None:
+        if (not isinstance(extra_objectives, list) or not extra_objectives
+                or any(not isinstance(o, str) or o not in CHECKPOINT_EXTRA_OBJECTIVES for o in extra_objectives)
+                or len(set(extra_objectives)) != len(extra_objectives)):
+            raise ValueError("checkpoint_extra_objectives must be a non-empty list of distinct entries from "
+                             f"{sorted(CHECKPOINT_EXTRA_OBJECTIVES)}")
+        if ema_epochs is not None:
+            raise ValueError("checkpoint_extra_objectives does not combine with ema_epochs")
+        if (context.config.get("inference") or {}).get("params", {}).get("negative_variant") is not None:
+            raise ValueError("Checkpoint-rule variants are evaluated with the standard test only (no negative_variant)")
+    if ema_epochs is not None:
+        number = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+        extra = list(ema_extra_epochs or [])
+        if not number(ema_epochs) or not all(number(h) for h in extra) or len(set(map(float, extra))) != len(extra) \
+                or float(ema_epochs) in map(float, extra):
+            raise ValueError("ema_epochs must be a positive number of epochs and ema_extra_epochs distinct further ones")
+    elif ema_extra_epochs is not None:
+        raise ValueError("ema_extra_epochs needs ema_epochs")
+    if negatives_per_epoch is not None:
+        if negatives_per_epoch != "all":
+            raise ValueError("negatives_per_epoch accepts only 'all'")
+        if type(positives_per_batch) is not int or positives_per_batch < 1:
+            raise ValueError("negatives_per_epoch='all' needs positives_per_batch (a positive integer)")
+        if negative_mix is not None or {"batch_size", "negatives_per_positive"} & params.keys():
+            raise ValueError("With negatives_per_epoch='all' batch size and pos_weight follow from the data; leave "
+                             "out batch_size, negatives_per_positive and negative_mix")
+    elif positives_per_batch is not None:
+        raise ValueError("positives_per_batch only works with negatives_per_epoch='all'")
     unknown = set(params) - set(vars(args))
     reserved = {"dataset_root", "cache_path", "output_dir", "skip_test", "rebuild_cache", "seed", "device"}
     if unknown or reserved & params.keys():
         raise ValueError(f"Invalid/reserved fitting settings: {unknown | (reserved & params.keys())}")
     for key, value in params.items():
         setattr(args, key, value)
+    if negative_mix is not None:
+        if not isinstance(negative_mix, dict) or not negative_mix:
+            raise ValueError("negative_mix must map negative types (random, aliens, shades) to counts per positive")
+        args.negative_mix = dict(negative_mix)
+    if negatives_per_epoch is not None:
+        args.negatives_per_epoch = negatives_per_epoch
+        args.positives_per_batch = positives_per_batch
+    if ema_epochs is not None:
+        args.ema_epochs = float(ema_epochs)
+        args.ema_extra_epochs = tuple(float(h) for h in (ema_extra_epochs or ()))
+    if train_negative_types is not None:
+        args.train_negative_types = tuple(train_negative_types)
+    if random_head_weight is not None:
+        args.random_head_weight = float(random_head_weight)
+    if extra_objectives is not None:
+        if args.task_mode == "regression":
+            raise ValueError("checkpoint_extra_objectives needs classification (val_auroc, loss of the classifier)")
+        args.checkpoint_extra_objectives = tuple(extra_objectives)
     model_params = context.config["predictor"]["params"]
     known_model_keys = {f.name for f in fields(ModelConfig)}
     translations = {"transformer_heads":"heads", "transformer_ffn":"ffn_channels", "sequence_length":"input_length"}
@@ -2439,6 +3046,23 @@ def baseline(context, data, **params):
     # component evaluates both assays exactly once using the frozen checkpoint.
     args.skip_test = True
     context.recorder.update(resolved_training_arguments={k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()})
+    inference = context.config.get("inference") or {}
+    if (str(inference.get("factory", "")).rsplit(":", 1)[-1] == "fixed_views"
+            and str(context.config["data"]["factory"]).endswith(":human301")):
+        # The test step (fixed_views) must use the crops of this validation unless a change is allowed
+        # explicitly; refuse a mismatch before the training instead of after it.
+        test = inference.get("params", {})
+        validation_starts, validation_shift = human301_evaluation_crops(
+            args.eval_crops, args.input_length, args.train_shift_max, args.eval_shift_max)
+        test_mode, test_shift = test.get("eval_crops", "multi"), test.get("eval_shift_max")
+        if test_mode == "range" and test_shift is None and args.eval_crops == "range":
+            test_shift = validation_shift
+        test_starts = human301_evaluation_crops(test_mode, args.input_length, args.train_shift_max, test_shift)[0]
+        test_rc = test.get("eval_rc", True)
+        if (test_starts, test_rc) != (validation_starts, args.eval_rc) and not (
+                test.get("allow_crop_mode_change") is True and test_rc == args.eval_rc):
+            raise ValueError("Inference must match the source-validation settings frozen in this recipe: "
+                             f"validation crops {list(validation_starts)}, test crops {list(test_starts)}")
     make_model = lambda config: invoke(context.config["predictor"], context, model_config=config)
     code = train_command(args, recorder=context.recorder, model_factory=make_model)
     if code:
@@ -2456,14 +3080,22 @@ def baseline(context, data, **params):
     context.artifacts["checkpoint"] = checkpoint
     return checkpoint
 
-def reuse_checkpoint(context, data, *, source_config: str):
+def reuse_checkpoint(context, data, *, source_config: str | None = None, source_configs: dict | None = None):
     """Inference-only fitting: reuse the frozen checkpoint of an identical model.
 
     The source experiment must have the same data and predictor recipe; its
     completed run for this TF/source assay/seed supplies model_for_prediction.pt
     unchanged. Nothing is trained here, so the experiment isolates a change of
     the inference component (e.g. test-time augmentation) from training noise.
+    source_configs maps seeds to source configurations ({"13": ..., "14": ...}) for one recipe over several
+    seeds whose checkpoints come from seed-specific configurations.
     """
+    if source_configs is not None:
+        if source_config is not None or not isinstance(source_configs, dict):
+            raise ValueError("Give either source_config or a source_configs mapping {seed: configuration}")
+        if str(context.seed) not in source_configs:
+            raise ValueError(f"source_configs names no configuration for seed {context.seed}")
+        source_config = source_configs[str(context.seed)]
     if not isinstance(source_config, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", source_config):
         raise ValueError("source_config must name a configuration from configs/")
     source_path = context.root / "configs" / (source_config + ".json")
@@ -2532,7 +3164,204 @@ def reuse_checkpoint(context, data, *, source_config: str):
     return context.artifacts["checkpoint"]
 
 
-def fixed_views(context, data, checkpoint, eval_crops="multi", eval_rc=True, allow_crop_mode_change=False):
+TYPED_EVALUATIONS = (("standard", None), ("nur_random", 1), ("nur_aliens", 2), ("nur_shades", 3))
+
+
+def write_typed_predictions(path: Path, sample_ids, labels, probabilities, classification_threshold, types) -> None:
+    """write_predictions with the negative type per row (positive, random, aliens, shades) as last column."""
+    from data import NEGATIVE_TYPE_NAMES
+    path.parent.mkdir(parents=True, exist_ok=True)
+    predicted = (probabilities >= classification_threshold).astype(np.int64)
+    threshold_text = f"{float(classification_threshold):.8g}"
+    with path.open("wt", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(["sample_id", "true_label", "binding_probability", "predicted_binary_label",
+                         "classification_threshold", "correct", "neg_typ"])
+        for sample_id, label, probability, guess, kind in zip(sample_ids, labels, probabilities, predicted, types,
+                                                              strict=True):
+            writer.writerow([sample_id, int(label), f"{float(probability):.8g}", int(guess), threshold_text,
+                             int(int(label) == int(guess)), NEGATIVE_TYPE_NAMES[int(kind)]])
+
+
+def _typed_metrics(labels, probabilities, threshold):
+    metrics = classification_metrics(labels, probabilities, threshold=threshold)
+    positive = int(labels.sum())
+    metrics.update(sample_count=len(labels), positive_count=positive, negative_count=len(labels) - positive,
+                   pr_baseline=float(labels.mean()), brier_score=float(brier_score_loss(labels, probabilities)),
+                   log_loss=float(log_loss(labels, np.asarray(probabilities, dtype=np.float64), labels=[0, 1])))
+    return metrics
+
+
+def _bridge_to_source(context, target, metrics, inference_config, device):
+    """b) against the original test of the source run (reuse_checkpoint): AUPRC must be reproduced."""
+    source = context.recorder.meta.get("checkpoint_source")
+    if not isinstance(source, dict) or not source.get("source_run_dir"):
+        return None
+    path = Path(source["source_run_dir"]) / "evaluations" / "standard" / target / "metrics.json"
+    try:
+        reference = json.loads(path.read_text())
+        original = reference["test_metrics"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"quelle": str(path), "status": "Originalauswertung nicht lesbar"}
+    same_views = json_text(reference.get("inference_config")) == json_text(inference_config)
+    device_name = torch_version = None
+    try:
+        for line in (Path(source["source_run_dir"]) / "records.jsonl").read_text().splitlines():
+            row = json.loads(line) if line.strip() else {}
+            if row.get("row_type") == "run":
+                device_name = row.get("device_name") or device_name
+                torch_version = row.get("torch_version") or torch_version
+    except (OSError, ValueError):
+        pass
+    bridge = {"quelle": str(path), "source_config": source.get("source_config"),
+              "auprc_original": original.get("auprc"), "auprc_nur_random": metrics["auprc"],
+              "auroc_original": original.get("auroc"), "auroc_nur_random": metrics["auroc"],
+              "n_original": [original.get("positive_count"), original.get("negative_count")],
+              "n_nur_random": [metrics["positive_count"], metrics["negative_count"]],
+              "gleiche_ansichten": same_views, "geraet_original": device_name,
+              "geraet_jetzt": torch.cuda.get_device_name(device) if device.type == "cuda" else str(device),
+              "torch_original": torch_version, "torch_jetzt": str(torch.__version__)}
+    if isinstance(original.get("auprc"), (int, float)):
+        bridge["abweichung_auprc"] = metrics["auprc"] - original["auprc"]
+    if isinstance(original.get("auroc"), (int, float)):
+        bridge["abweichung_auroc"] = metrics["auroc"] - original["auroc"]
+    bridge["identisch"] = bool(same_views and bridge.get("abweichung_auprc") == 0.0
+                               and bridge.get("abweichung_auroc") == 0.0 and bridge["n_original"] == bridge["n_nur_random"])
+    bridge["status"] = "identisch" if bridge["identisch"] else "ABWEICHUNG"
+    return bridge
+
+
+def typed_test_evaluation(context, target, cache_path, negative_variant, model, criterion, training_config,
+                          frozen, training_args, eval_views, eval_rc, starts, inference_config, checkpoint,
+                          checkpoint_hash, source_hash, parameter_count, trainable, config, device, amp, variant=None):
+    """One inference over all test sequences of the typed cache, four evaluations from it.
+
+    standard   positives against all negatives (random, aliens, shades): the main number
+    nur_random positives against random only: exactly the original test set (bridge to earlier results)
+    nur_aliens, nur_shades  positives against one negative type
+    The original test rows are scored first, in their order and batches; the added negatives follow.
+    With variant (EMA variants of K20/K21; frozen and checkpoint are the variant's) the same four evaluations are
+    named <variant>, <variant>_nur_random, <variant>_nur_aliens and <variant>_nur_shades, without bridge."""
+    from data import NEGATIVE_TYPE_NAMES, resolve_negative_cache_paths, validate_negative_types
+    def kennung(evaluation_id):
+        if variant is None:
+            return evaluation_id
+        return variant if evaluation_id == "standard" else f"{variant}_{evaluation_id}"
+    wall_start = time.perf_counter()
+    typed_path = resolve_negative_cache_paths({target: cache_path}, negative_variant)[target]
+    cache = load_cache(typed_path)
+    neg_type = validate_negative_types(cache)
+    parent_rows = int(cache["summary"]["parent_cache"]["rows"])
+    test = np.flatnonzero(cache["split"] == 2)
+    original, added = test[test < parent_rows], test[test >= parent_rows]
+    if np.any(neg_type[original] > 1) or np.any(neg_type[added] < 2):
+        raise ValueError(f"Unexpected row layout in the typed cache {typed_path}")
+    cache_hash = file_hash(typed_path)
+    workers, batch_size = training_args["num_workers"], training_args["eval_batch_size"]
+    threshold = frozen["classification_threshold"]
+    # The original test ran after training, i.e. after seed_everything (cuDNN deterministic, no benchmark);
+    # the same algorithm choice is needed for a bit-identical bridge b) in inference-only runs.
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    if device.type == "cuda": torch.cuda.synchronize(device)
+    started = time.perf_counter()
+    parts = []
+    for indices in (original, added):
+        if not indices.size:
+            continue
+        loader = make_loader(TFBindingDataset(cache, indices), batch_size, False, workers, device)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")      # metrics of the negatives-only part are not used
+            parts.append(run_epoch(model, loader, device, criterion, training_config, optimizer=None, scaler=None,
+                                   use_amp=amp, gradient_clip=training_args["gradient_clip"],
+                                   classification_threshold=threshold, eval_crops=eval_views, eval_rc=eval_rc))
+    if device.type == "cuda": torch.cuda.synchronize(device)
+    elapsed = time.perf_counter() - started
+    order = np.concatenate([original, added])
+    labels = np.concatenate([part.labels for part in parts])
+    probabilities = np.concatenate([part.probabilities for part in parts])
+    sample_ids = [sample for part in parts for sample in part.sample_ids]
+    chromosomes = [chrom for part in parts for chrom in part.chromosomes]
+    types = neg_type[order]
+    losses = {key: sum(part.losses[key] * len(part.labels) for part in parts) / len(labels) for key in parts[0].losses}
+    type_counts = {NEGATIVE_TYPE_NAMES[code]: int(np.sum(types == code)) for code in NEGATIVE_TYPE_NAMES}
+    evaluations, metrics_by_id = {}, {}
+    for evaluation_id, code in TYPED_EVALUATIONS:
+        mask = np.ones(len(labels), dtype=bool) if code is None else (types == 0) | (types == code)
+        if np.unique(labels[mask]).size != 2:
+            raise ValueError(f"{context.tf} {target} {evaluation_id}: needs positives and negatives")
+        metrics_by_id[evaluation_id] = _typed_metrics(labels[mask], probabilities[mask], threshold)
+        evaluations[evaluation_id] = mask
+    bridge = None if variant is not None else _bridge_to_source(context, target, metrics_by_id["nur_random"],
+                                                                 inference_config, device)
+    summary_line = {key: {"auroc": m["auroc"], "auprc": m["auprc"], "n_pos": m["positive_count"],
+                          "n_neg": m["negative_count"], "zufallsniveau": m["pr_baseline"]}
+                    for key, m in metrics_by_id.items()}
+    for evaluation_id, code in TYPED_EVALUATIONS:
+        mask, metrics = evaluations[evaluation_id], metrics_by_id[evaluation_id]
+        output = context.run_dir / "evaluations" / kennung(evaluation_id) / target
+        output.mkdir(parents=True, exist_ok=False)
+        standard = evaluation_id == "standard"
+        if standard:
+            write_typed_predictions(output / "predictions.tsv", sample_ids, labels, probabilities, threshold, types)
+            write_classification_curves(output, SimpleNamespace(labels=labels, probabilities=probabilities,
+                                                                chromosomes=chromosomes), "classification")
+        write_confusion_matrix(output / "confusion_matrix.tsv", metrics)
+        write_binary_summary(output / "summary.txt", metrics, "frozen-source-validation")
+        payload = {
+            "experiment_id": context.config["name"], "tf": context.tf, "train_assay": context.train_assay,
+            "test_assay": target, "seed": context.seed, "evaluation_id": kennung(evaluation_id), "status": "completed",
+            "checkpoint_path": str(checkpoint), "checkpoint_sha256": checkpoint_hash,
+            "checkpoint_epoch": int(frozen["epoch"]), "threshold_strategy": training_args["threshold_strategy"],
+            "threshold": threshold, "train_cache_sha256": source_hash, "test_cache_sha256": cache_hash,
+            "test_cache_path": str(typed_path), "negative_variant": negative_variant,
+            "negatives": "all" if code is None else NEGATIVE_TYPE_NAMES[code],
+            "test_metrics": metrics, "losses": losses if standard else None,
+            "inference_s": elapsed if standard else 0.0,
+            "evaluation_wall_s": (time.perf_counter() - wall_start) if standard else 0.0,
+            "inference_config": dict(inference_config), "neg_typ_counts": type_counts,
+            "typed_evaluations": summary_line,
+        }
+        if variant is not None:
+            payload["variant"] = variant
+        if not standard:
+            payload["predictions_in"] = str(context.run_dir / "evaluations" / kennung("standard") / target
+                                            / "predictions.tsv")
+        if bridge is not None and evaluation_id in ("standard", "nur_random"):
+            payload["bruecke_zum_original"] = bridge
+        atomic_json(output / "metrics.json", payload)
+        selected = order[mask]
+        context.recorder.record(
+            "evaluation", status="completed", test_assay=target, direction=f"{context.train_assay}_to_{target}",
+            evaluation_id=kennung(evaluation_id), device=str(device), **metrics,
+            classification_loss=losses["classification"] if standard else None,
+            regression_loss=losses["regression"] if standard else None,
+            total_loss=losses["total"] if standard else None,
+            inference_s=payload["inference_s"], evaluation_wall_s=payload["evaluation_wall_s"],
+            samples_per_s=(len(labels) / elapsed) if standard and elapsed > 0 else None,
+            checkpoint_path=str(checkpoint), checkpoint_sha256=checkpoint_hash, best_epoch=int(frozen["epoch"]),
+            threshold_strategy=training_args["threshold_strategy"], parameter_count=parameter_count,
+            trainable_parameter_count=trainable, test_cache_path=str(typed_path), test_cache_sha256=cache_hash,
+            split_hash=hashlib.sha256(cache_hash.encode() + selected.tobytes()).hexdigest(),
+            evaluation_crops_json=json_text(starts), evaluation_rc=eval_rc,
+            forward_views=len(starts) * (2 if eval_rc else 1), model_config_json=json_text(asdict(config)),
+            inference_config_json=json_text(payload["inference_config"]),
+            test_positive=metrics["positive_count"], test_negative=metrics["negative_count"],
+            extra_json=json_text({"negative_variant": negative_variant, "negatives": payload["negatives"],
+                                  "bruecke_zum_original": payload.get("bruecke_zum_original")}))
+    text = "; ".join(f"{key} {m['auprc']:.6f} (Zufall {m['pr_baseline']:.4f})" for key, m in metrics_by_id.items())
+    print(f"{context.tf} {context.train_assay}->{target}{f' [{variant}]' if variant else ''}: AUPRC {text}; "
+          f"{elapsed:.2f}s")
+    if bridge is not None:
+        if "abweichung_auprc" in bridge:
+            print(f"  Brücke b) zu {bridge.get('source_config')}: AUPRC {bridge['auprc_nur_random']:.6f} gegen "
+                  f"{bridge['auprc_original']:.6f} (Abweichung {bridge['abweichung_auprc']:+.3e}): {bridge['status']}")
+        else:
+            print(f"  Brücke b): {bridge['status']} ({bridge['quelle']})")
+
+
+def fixed_views(context, data, checkpoint, eval_crops="multi", eval_rc=True, allow_crop_mode_change=False,
+                eval_shift_max=None, negative_variant=None):
     if checkpoint is None:
         raise ValueError("fixed_views requires a trained checkpoint")
     device = resolve_device(context.device)
@@ -2540,14 +3369,30 @@ def fixed_views(context, data, checkpoint, eval_crops="multi", eval_rc=True, all
     source_hash = context.recorder.meta.get("train_cache_sha256")
     if not source_hash or frozen["cache_sha256"] != source_hash:
         raise ValueError("Source checkpoint/cache provenance mismatch")
-    if (eval_crops,eval_rc) != (frozen["evaluation_crop_mode"], frozen["evaluation_reverse_complement"]):
+    config = ModelConfig(**frozen["model_config"])
+    if eval_crops == "range" and eval_shift_max is None and frozen["evaluation_crop_mode"] == "range":
+        eval_shift_max = frozen["evaluation_shift_max"]   # the crops of the source validation
+    starts, crop_shift = human301_evaluation_crops(
+        eval_crops, config.sequence_length,
+        context.recorder.meta["resolved_training_arguments"].get("train_shift_max"), eval_shift_max)
+    frozen_starts = frozen.get("evaluation_crop_starts")
+    if frozen_starts is None:
+        changed = (eval_crops,eval_rc) != (frozen["evaluation_crop_mode"], frozen["evaluation_reverse_complement"])
+    else:
+        # The crop starts decide: 'range' can differ from the validation by its shift alone.
+        changed = (list(starts),eval_rc) != (list(frozen_starts), frozen["evaluation_reverse_complement"])
+    if changed:
         # Test-time augmentation experiments may evaluate with more crops than
         # the validation used for checkpoint selection; this must be explicit.
         if not (allow_crop_mode_change is True and eval_rc == frozen["evaluation_reverse_complement"]):
             raise ValueError("Inference must match the source-validation settings frozen in this recipe")
-        print(f"Inference crop mode {eval_crops!r} differs from the validation mode "
-              f"{frozen['evaluation_crop_mode']!r} (explicitly allowed; threshold from validation).")
-    config = ModelConfig(**frozen["model_config"])
+        if "range" in (eval_crops, frozen["evaluation_crop_mode"]):
+            print(f"Inference crops {list(starts)} differ from the validation crops "
+                  f"{list(frozen_starts or ())} (explicitly allowed; threshold from validation).")
+        else:
+            print(f"Inference crop mode {eval_crops!r} differs from the validation mode "
+                  f"{frozen['evaluation_crop_mode']!r} (explicitly allowed; threshold from validation).")
+    eval_views = starts if eval_crops == "range" else eval_crops
     model = invoke(context.config["predictor"], context, model_config=config).to(device)
     model.load_state_dict(frozen["model_state"], strict=True)
     parameter_count, trainable = count_parameters(model)
@@ -2558,10 +3403,17 @@ def fixed_views(context, data, checkpoint, eval_crops="multi", eval_rc=True, all
     batch_size = training_args["eval_batch_size"]
     amp = bool(frozen["amp_enabled"]) and device.type == "cuda"
     checkpoint_hash = file_hash(checkpoint)
-    starts = evaluation_crop_starts(301,config.sequence_length,eval_crops)
+    inference_config = {"crop_starts":starts,"reverse_complement":eval_rc,"aggregation":"mean_probability"}
+    if crop_shift is not None:
+        inference_config.update(crop_mode="range",shift_max=crop_shift)
     for target in context.config["test_assays"]:
         if target not in data:
             raise ValueError(f"No {target} cache for {context.tf}")
+        if negative_variant is not None:
+            typed_test_evaluation(context, target, data[target], negative_variant, model, criterion, training_config,
+                                  frozen, training_args, eval_views, eval_rc, starts, inference_config, checkpoint,
+                                  checkpoint_hash, source_hash, parameter_count, trainable, config, device, amp)
+            continue
         wall_start = time.perf_counter()
         output = context.run_dir / "evaluations" / "standard" / target
         output.mkdir(parents=True, exist_ok=False)
@@ -2574,7 +3426,7 @@ def fixed_views(context, data, checkpoint, eval_crops="multi", eval_rc=True, all
         started = time.perf_counter()
         result = run_epoch(model,loader,device,criterion,training_config,
             optimizer=None,scaler=None,use_amp=amp,gradient_clip=training_args["gradient_clip"],
-            classification_threshold=frozen["classification_threshold"],eval_crops=eval_crops,eval_rc=eval_rc)
+            classification_threshold=frozen["classification_threshold"],eval_crops=eval_views,eval_rc=eval_rc)
         if device.type == "cuda": torch.cuda.synchronize(device)
         elapsed = time.perf_counter()-started
         metrics = dict(result.classification)
@@ -2593,7 +3445,7 @@ def fixed_views(context, data, checkpoint, eval_crops="multi", eval_rc=True, all
             "threshold_strategy":training_args["threshold_strategy"],"threshold":frozen["classification_threshold"],
             "train_cache_sha256":source_hash,"test_cache_sha256":cache_hash,"test_metrics":metrics,
             "losses":result.losses,"inference_s":elapsed,"evaluation_wall_s":time.perf_counter()-wall_start,
-            "inference_config":{"crop_starts":starts,"reverse_complement":eval_rc,"aggregation":"mean_probability"},
+            "inference_config":dict(inference_config),
         }
         atomic_json(output/"metrics.json",payload)
         context.recorder.record("evaluation",status="completed",test_assay=target,
@@ -2609,6 +3461,85 @@ def fixed_views(context, data, checkpoint, eval_crops="multi", eval_rc=True, all
             model_config_json=json_text(asdict(config)),inference_config_json=json_text(payload["inference_config"]),
             test_positive=positive,test_negative=len(result.labels)-positive)
         print(f"{context.tf} {context.train_assay}->{target}: AUPRC={metrics['auprc']:.6f}; {elapsed:.2f}s")
+    for name, filename in (frozen.get("variants") or {}).items():
+        variant_path = Path(checkpoint).parent / filename
+        if not variant_path.is_file():
+            raise ValueError(f"Variant checkpoint missing: {variant_path}")
+        variant = torch.load(variant_path, map_location=device, weights_only=True)
+        # EMA variants share the epoch of the main checkpoint; checkpoint-rule variants (D14) have their own
+        if variant["cache_sha256"] != source_hash or (variant.get("checkpoint_rule") is None
+                                                      and variant["epoch"] != frozen["epoch"]):
+            raise ValueError(f"Variant {name} does not belong to this checkpoint")
+        model.load_state_dict(variant["model_state"], strict=True)
+        variant_hash = file_hash(variant_path)
+        head = variant.get("head")
+        variant_criterion = criterion
+        if head is not None:
+            # Y01: the variant reads the same weights through the second head; own pos_weight for its losses
+            if head != "random" or getattr(model, "random_head", None) is None:
+                raise ValueError(f"Variant {name} asks for the head {head!r}, which this model does not have")
+            variant_criterion = torch.nn.BCEWithLogitsLoss(
+                pos_weight=torch.tensor(float(variant["negatives_per_positive"]), device=device))
+        if head is not None or getattr(model, "active_head", None) is not None:
+            model.active_head = head
+        if negative_variant is not None:
+            # EMA variants with typed negatives (K20, K21): the same four evaluations as the main model
+            for target in context.config["test_assays"]:
+                typed_test_evaluation(context, target, data[target], negative_variant, model, variant_criterion,
+                                      training_config, variant, training_args, eval_views, eval_rc, starts,
+                                      inference_config, variant_path, variant_hash, source_hash, parameter_count,
+                                      trainable, config, device, amp, variant=name)
+            continue
+        for target in context.config["test_assays"]:
+            wall_start = time.perf_counter()
+            output = context.run_dir / "evaluations" / name / target
+            output.mkdir(parents=True, exist_ok=False)
+            cache_path = Path(data[target])
+            cache = load_cache(cache_path)
+            indices = np.flatnonzero(cache["split"] == 2)
+            cache_hash = file_hash(cache_path)
+            loader = make_loader(TFBindingDataset(cache,indices),batch_size,False,workers,device)
+            if device.type == "cuda": torch.cuda.synchronize(device)
+            started = time.perf_counter()
+            result = run_epoch(model,loader,device,variant_criterion,training_config,
+                optimizer=None,scaler=None,use_amp=amp,gradient_clip=training_args["gradient_clip"],
+                classification_threshold=variant["classification_threshold"],eval_crops=eval_views,eval_rc=eval_rc)
+            if device.type == "cuda": torch.cuda.synchronize(device)
+            elapsed = time.perf_counter()-started
+            metrics = dict(result.classification)
+            positive = int(result.labels.sum())
+            metrics.update(sample_count=len(result.labels),positive_count=positive,negative_count=len(result.labels)-positive,
+                pr_baseline=float(result.labels.mean()),brier_score=float(brier_score_loss(result.labels,result.probabilities)),
+                log_loss=float(log_loss(result.labels,np.asarray(result.probabilities,dtype=np.float64),labels=[0,1])))
+            write_predictions(output/"predictions.tsv",result,variant["classification_threshold"])
+            write_confusion_matrix(output/"confusion_matrix.tsv",metrics)
+            write_binary_summary(output/"summary.txt",metrics,"frozen-source-validation")
+            write_classification_curves(output,result,"classification")
+            payload = {
+                "experiment_id":context.config["name"],"tf":context.tf,"train_assay":context.train_assay,
+                "test_assay":target,"seed":context.seed,"evaluation_id":name,"status":"completed",
+                "checkpoint_path":str(variant_path),"checkpoint_sha256":variant_hash,"checkpoint_epoch":int(variant["epoch"]),
+                "threshold_strategy":training_args["threshold_strategy"],"threshold":variant["classification_threshold"],
+                "train_cache_sha256":source_hash,"test_cache_sha256":cache_hash,"test_metrics":metrics,
+                "losses":result.losses,"inference_s":elapsed,"evaluation_wall_s":time.perf_counter()-wall_start,
+                "inference_config":dict(inference_config),
+            }
+            atomic_json(output/"metrics.json",payload)
+            context.recorder.record("evaluation",status="completed",test_assay=target,
+                direction=f"{context.train_assay}_to_{target}",evaluation_id=name,device=str(device),
+                **metrics,classification_loss=result.losses["classification"],regression_loss=result.losses["regression"],
+                total_loss=result.losses["total"],inference_s=elapsed,evaluation_wall_s=payload["evaluation_wall_s"],
+                samples_per_s=len(result.labels)/elapsed,checkpoint_path=str(variant_path),checkpoint_sha256=variant_hash,
+                best_epoch=int(variant["epoch"]),threshold_strategy=training_args["threshold_strategy"],
+                parameter_count=parameter_count,trainable_parameter_count=trainable,
+                test_cache_path=str(cache_path),test_cache_sha256=cache_hash,
+                split_hash=hashlib.sha256(cache_hash.encode()+indices.tobytes()).hexdigest(),
+                evaluation_crops_json=json_text(starts),evaluation_rc=eval_rc,forward_views=len(starts)*(2 if eval_rc else 1),
+                model_config_json=json_text(asdict(config)),inference_config_json=json_text(payload["inference_config"]),
+                test_positive=positive,test_negative=len(result.labels)-positive)
+            print(f"{context.tf} {context.train_assay}->{target} [{name}]: AUPRC={metrics['auprc']:.6f}; {elapsed:.2f}s")
+    if getattr(model, "active_head", None) is not None:
+        model.active_head = None
 
 def supervised(context):
     data = invoke(context.config["data"], context)
@@ -2885,10 +3816,27 @@ def _collect(root, experiment, config, destination, *, allow_code_version_mismat
             "statistic":"span","aggregation_unit":"calendar_span","status":"completed","included_in_summary":True,
             "metric_name":"experiment_elapsed_wall_s","metric_value":(finished-started).total_seconds(),
             "metric_unit":"s","n_runs":len(chosen)})
+    deviations = load_deviations(experiment)
+    for run_id in sorted(active):
+        recomputed = metadata[run_id].get("fp32_neu_gerechnet")
+        if recomputed:
+            meta = metadata[run_id]
+            key = (meta.get("tf"), meta.get("train_assay"), str(meta.get("seed")))
+            text = fp32_deviation_text(recomputed)
+            deviations[key] = f"{deviations[key]}; {text}" if key in deviations else text
+    fieldnames = COLUMNS
+    if deviations:
+        # Documented deviation of single runs (e.g. a repeat after an abort): filled in the run and evaluation rows
+        # of the selected run of that TF/assay/seed, empty elsewhere. Experiments without the file are unchanged.
+        fieldnames = COLUMNS + ["abweichung"]
+        for row in rows:
+            key = (row.get("tf"), row.get("train_assay"), str(row.get("seed")))
+            if row["row_type"] in ("run", "evaluation") and row.get("run_id") in active and key in deviations:
+                row["abweichung"] = deviations[key]
     csv_path=destination/f"{config['name']}.csv"
     tmp=csv_path.with_name(csv_path.name+f".{os.getpid()}.tmp")
     with tmp.open("w",newline="") as handle:
-        writer=csv.DictWriter(handle,fieldnames=COLUMNS,extrasaction="raise")
+        writer=csv.DictWriter(handle,fieldnames=fieldnames,extrasaction="raise")
         writer.writeheader()
         for row in all_rows:
             writer.writerow({k:("" if v is None else v) for k,v in row.items()})
@@ -2906,19 +3854,37 @@ def fmt(value,digits=4):
     return "—" if n is None else f"{n:.{digits}f}"
 
 
+def load_deviations(experiment):
+    """results/<experiment>/abweichungen.json: {"abweichungen": [{"tf", "train_assay", "seed", "text"}]}."""
+    path = experiment / "abweichungen.json"
+    if not path.is_file():
+        return {}
+    entries = json.loads(path.read_text()).get("abweichungen", [])
+    return {(e["tf"], e["train_assay"], str(e["seed"])): str(e["text"]) for e in entries}
+
+
 def write_report(experiment,config,rows,aggregated,csv_path):
     runs=[r for r in rows if r["row_type"]=="run"]
     selected=[r for r in runs if truth(r.get("included_in_summary"))]
+    deviation_lines=[f"- {r.get('tf')} {r.get('train_assay')} seed {r.get('seed')}: {r['abweichung']}"
+                     for r in selected if r.get("abweichung")]
     lines=[f"# {config['name']}","",config.get("description",""),"",
         f"Reference: `{config['reference']}`. Selected completed runs: {len(selected)}. Recorded attempts: {len(runs)}.",
         f"Standardized CSV: `{csv_path.relative_to(experiment.parent.parent)}`.","",
+        *(["## Abweichungen",""]+deviation_lines+[""] if deviation_lines else []),
         "## Test metrics", "", "Seeds are averaged per TF before aggregation across TFs.","",
         "| Direction | TFs | Runs | AUPRC mean | AUPRC median | AUROC mean | MCC mean | Δ AUPRC mean |",
         "|---|---:|---:|---:|---:|---:|---:|---:|"]
     means=[r for r in aggregated if r["summary_level"]=="experiment" and r["summary_source"]=="evaluation" and r["statistic"]=="mean"]
+    typed=len({r.get("evaluation_id") for r in means})>1
+    if typed:
+        lines[-2:]=["| Direction | Evaluation | TFs | Runs | AUPRC mean | AUPRC median | AUROC mean | MCC mean | Δ AUPRC mean |",
+                    "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
     for row in means:
-        median=next(r for r in aggregated if r["summary_level"]=="experiment" and r["summary_source"]=="evaluation" and r["statistic"]=="median" and r.get("direction")==row["direction"])
-        lines.append(f"| {row['direction']} | {row['n_tfs']} | {row['n_runs']} | {fmt(row.get('auprc'))} | {fmt(median.get('auprc'))} | {fmt(row.get('auroc'))} | {fmt(row.get('mcc'))} | {fmt(row.get('delta_auprc'))} |")
+        median=next(r for r in aggregated if r["summary_level"]=="experiment" and r["summary_source"]=="evaluation" and r["statistic"]=="median" and r.get("direction")==row["direction"]
+                    and (not typed or r.get("evaluation_id")==row.get("evaluation_id")))
+        label=f"{row['direction']} | {row.get('evaluation_id')}" if typed else row['direction']
+        lines.append(f"| {label} | {row['n_tfs']} | {row['n_runs']} | {fmt(row.get('auprc'))} | {fmt(median.get('auprc'))} | {fmt(row.get('auroc'))} | {fmt(row.get('mcc'))} | {fmt(row.get('delta_auprc'))} |")
     lines += ["","## Runtime per TF and source assay","",
         "Training totals count each trained model once. Epoch time includes training, validation, mining and epoch overhead before checkpoint/report writing.","",
         "| TF | Source | Seeds | Epochs mean | Epoch seconds mean | Training seconds sum | Inference seconds sum |",

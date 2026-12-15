@@ -1,0 +1,104 @@
+{
+  "schema_version": "1.0",
+  "name": "K21_K18_random8_aliens2_middle",
+  "description": "As K18_K15_deep_supervision0p3_middle, but 8 random + 2 aliens negatives per positive and epoch, as N6 against 01 (ras negatives for data and inference). Hard-negative mining (0.25) stays and works per negative type, so every batch keeps 8 random + 2 aliens per positive. Validation and test on all three negative types (standard, nur_random, nur_aliens, nur_shades); compared with K18 on nur_random. Middle TF profile.",
+  "reference": "K18_K15_deep_supervision0p3_middle",
+  "workflow": {
+    "factory": "training:supervised",
+    "params": {}
+  },
+  "data": {
+    "factory": "data:human301",
+    "params": {
+      "negative_variant": "ras"
+    }
+  },
+  "predictor": {
+    "factory": "model:maa",
+    "params": {
+      "sequence_length": 256,
+      "embed_channels": 128,
+      "encoder_channels": [
+        80,
+        96,
+        128
+      ],
+      "bottleneck_length": 64,
+      "motif_kernels": [
+        3,
+        6,
+        9,
+        12
+      ],
+      "transformer_heads": 4,
+      "transformer_ffn": 256,
+      "dropout": 0.1,
+      "activation": "relu",
+      "classification_readout": "center-logsumexp-16",
+      "regression_nonnegative": true,
+      "channel_dropout": 0.2,
+      "se_blocks": true,
+      "se_pool": "mean",
+      "se_reduction": 4,
+      "deep_supervision_weight": 0.3
+    }
+  },
+  "fitting": {
+    "factory": "training:baseline",
+    "params": {
+      "epochs": 100,
+      "batch_size": 88,
+      "num_workers": 4,
+      "eval_batch_size": 128,
+      "negatives_per_positive": 10,
+      "hard_negative_fraction": 0.25,
+      "hard_negative_start_epoch": 6,
+      "hard_negative_refresh": 5,
+      "learning_rate": 0.0003,
+      "min_learning_rate": 1e-06,
+      "weight_decay": 0.0001,
+      "adam_beta1": 0.9,
+      "adam_beta2": 0.999,
+      "adam_eps": 1e-08,
+      "gradient_clip": 1,
+      "patience": 10,
+      "min_delta": 0.0001,
+      "min_checkpoint_epoch": 1,
+      "amp": true,
+      "reverse_complement_probability": 0.5,
+      "checkpoint_objective": "auto",
+      "threshold_strategy": "val-mcc",
+      "classification_threshold": 0.5,
+      "ema_epochs": 2,
+      "ema_extra_epochs": [
+        1,
+        4
+      ],
+      "negative_mix": {
+        "random": 8,
+        "aliens": 2
+      }
+    }
+  },
+  "inference": {
+    "factory": "training:fixed_views",
+    "params": {
+      "eval_crops": "multi",
+      "eval_rc": true,
+      "negative_variant": "ras"
+    }
+  },
+  "analyses": [],
+  "seeds": [
+    13
+  ],
+  "train_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "test_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "task_profile": "middle"
+}

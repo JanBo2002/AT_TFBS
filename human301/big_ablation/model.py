@@ -16,7 +16,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-SCRIPT_VERSION = '5.7.0-block-b-architecture-options'
+SCRIPT_VERSION = '5.14.0-random-head'
 
 if torch.version.hip is not None:
     print("ROCm detected: forcing mathematical SDPA backend")
@@ -310,14 +310,19 @@ class DownresBlock(nn.Module):
         norm: NormalizationName = "rmsbatch",
         norm_groups: int = 8,
         drop_path: float = 0.0,
+        kernel_size: int = 5,
+        dilation: int = 1,
+        blocks: int = 2,
     ) -> None:
         super().__init__()
         self.first = ConvBlock(
-            in_channels, out_channels, kernel_size=5, activation=activation, norm=norm, norm_groups=norm_groups,
+            in_channels, out_channels, kernel_size=kernel_size, dilation=dilation, activation=activation,
+            norm=norm, norm_groups=norm_groups,
         )
         self.second = ConvBlock(
-            out_channels, out_channels, kernel_size=5, activation=activation, norm=norm, norm_groups=norm_groups,
-        )
+            out_channels, out_channels, kernel_size=kernel_size, dilation=dilation, activation=activation,
+            norm=norm, norm_groups=norm_groups,
+        ) if blocks == 2 else None
         self.out_channels = out_channels
         # Stochastic depth only on true identity residuals: the channel-changing
         # first branch has no identity to fall back to and is never dropped.
@@ -329,7 +334,46 @@ class DownresBlock(nn.Module):
         if self.drop_first:
             first = self.drop_path(first)
         out = first + pad_or_crop_channels(x, self.out_channels)
+        if self.second is None:
+            return out
         return out + self.drop_path(self.second(out))
+
+
+class ConvNeXtBlock(nn.Module):
+    """1D ConvNeXt block: depthwise conv 7 -> LayerNorm -> MLP (x4, GELU) -> layer scale, residual."""
+
+    def __init__(self, channels: int, kernel_size: int = 7, dilation: int = 1, drop_path: float = 0.0) -> None:
+        super().__init__()
+        self.depthwise = nn.Conv1d(channels, channels, kernel_size, padding=dilation * (kernel_size - 1) // 2,
+                                   dilation=dilation, groups=channels)
+        self.norm = nn.LayerNorm(channels)
+        self.expand = nn.Linear(channels, 4 * channels)
+        self.project = nn.Linear(4 * channels, channels)
+        self.gamma = nn.Parameter(torch.full((channels,), 1e-6))
+        self.drop_path = DropPath(drop_path)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.project(F.gelu(self.expand(self.norm(self.depthwise(x).transpose(1, 2)))))
+        return x + self.drop_path((self.gamma * y).transpose(1, 2))
+
+
+class ConvNeXtDownBlock(nn.Module):
+    """Encoder stage of ConvNeXt blocks; a 1x1 projection adapts the width where it changes."""
+
+    def __init__(self, in_channels: int, out_channels: int, blocks: int = 2, dilation: int = 1,
+                 drop_path: float = 0.0) -> None:
+        super().__init__()
+        self.projection = nn.Conv1d(in_channels, out_channels, kernel_size=1) \
+            if in_channels != out_channels else nn.Identity()
+        self.blocks = nn.ModuleList([ConvNeXtBlock(out_channels, dilation=dilation, drop_path=drop_path)
+                                     for _ in range(blocks)])
+        self.out_channels = out_channels
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.projection(x)
+        for block in self.blocks:
+            x = block(x)
+        return x
 
 
 class UpresBlock(nn.Module):
@@ -378,6 +422,123 @@ class UpresBlock(nn.Module):
         return out + self.drop_path(self.refine(out))
 
 
+class SwiGLU(nn.Module):
+    """Gated FFN W2(SiLU(W1 x) * W3 x) over the channel axis."""
+
+    def __init__(self, channels: int, hidden: int, dropout: float, channels_last: bool) -> None:
+        super().__init__()
+        if channels_last:
+            self.gate = nn.Linear(channels, 2 * hidden)
+            self.out = nn.Linear(hidden, channels)
+        else:
+            self.gate = nn.Conv1d(channels, 2 * hidden, kernel_size=1)
+            self.out = nn.Conv1d(hidden, channels, kernel_size=1)
+        self.dropout_hidden = nn.Dropout(dropout)
+        self.dropout_out = nn.Dropout(dropout)
+        self.axis = -1 if channels_last else 1
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        value, gate = self.gate(x).chunk(2, dim=self.axis)
+        return self.dropout_out(self.out(self.dropout_hidden(F.silu(gate) * value)))
+
+
+class RecurrentBlock(nn.Module):
+    """Bidirectional LSTM over the bottleneck tokens, pre-norm and residual."""
+
+    def __init__(self, channels: int, dropout: float = 0.1, drop_path: float = 0.0) -> None:
+        super().__init__()
+        if channels % 2:
+            raise ValueError("channels must be even for the bidirectional LSTM")
+        self.norm = nn.LayerNorm(channels)
+        self.lstm = nn.LSTM(channels, channels // 2, batch_first=True, bidirectional=True)
+        self.dropout = nn.Dropout(dropout)
+        self.drop_path = DropPath(drop_path)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        sequence = x.transpose(1, 2)
+        # The LSTM always runs in float32 (64 tokens are cheap); some backends lack half-precision LSTM kernels.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            recurrent, _ = self.lstm(self.norm(sequence.float()).contiguous())
+        sequence = sequence + self.drop_path(self.dropout(recurrent.to(sequence.dtype)))
+        return sequence.transpose(1, 2)
+
+
+class DilatedConvBlock(nn.Module):
+    """Pre-norm residual block with one full dilated convolution (kernel 3)."""
+
+    def __init__(self, channels: int, dilation: int, dropout: float = 0.1, activation: ActivationName = "relu",
+                 drop_path: float = 0.0, kernel_size: int = 3) -> None:
+        super().__init__()
+        self.norm = RMSNormChannels(channels)
+        self.activation = make_activation(activation)
+        self.conv = WSConv1d(channels, channels, kernel_size=kernel_size,
+                             padding=dilation * (kernel_size - 1) // 2, dilation=dilation)
+        self.dropout = nn.Dropout(dropout)
+        self.drop_path = DropPath(drop_path)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.drop_path(self.dropout(self.conv(self.activation(self.norm(x)))))
+
+
+class QueryReadout(nn.Module):
+    """Learnable queries cross-attend to the bottleneck tokens; the logit is the LogSumExp of per-query scores.
+
+    Set keep_attention to True (e.g. via query_attention_maps) to keep the head-averaged attention weights
+    [B, queries, tokens] and the per-query scores of the last forward pass.
+    """
+
+    def __init__(self, channels: int, queries: int = 8, num_heads: int = 4, ffn_channels: int = 256,
+                 dropout: float = 0.1, activation: ActivationName = "relu") -> None:
+        super().__init__()
+        self.queries = nn.Parameter(torch.zeros(1, queries, channels))
+        nn.init.trunc_normal_(self.queries, std=0.02)
+        self.norm_tokens = nn.LayerNorm(channels)
+        self.norm_queries = nn.LayerNorm(channels)
+        self.attention = nn.MultiheadAttention(channels, num_heads, dropout=dropout, batch_first=True)
+        self.norm_ffn = nn.LayerNorm(channels)
+        self.ffn = nn.Sequential(
+            nn.Linear(channels, ffn_channels),
+            make_activation(activation),
+            nn.Dropout(dropout),
+            nn.Linear(ffn_channels, channels),
+            nn.Dropout(dropout),
+        )
+        self.norm_out = nn.LayerNorm(channels)
+        self.score = nn.Linear(channels, 1)
+        self.keep_attention = False
+        self.last_attention = None
+        self.last_scores = None
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        keys = self.norm_tokens(tokens.transpose(1, 2))
+        queries = self.queries.expand(tokens.shape[0], -1, -1)
+        attended, weights = self.attention(self.norm_queries(queries), keys, keys,
+                                           need_weights=self.keep_attention, average_attn_weights=True)
+        queries = queries + attended
+        queries = queries + self.ffn(self.norm_ffn(queries))
+        scores = self.score(self.norm_out(queries)).squeeze(-1)
+        if self.keep_attention:
+            self.last_attention, self.last_scores = weights, scores
+        return torch.logsumexp(scores, dim=1) - math.log(scores.shape[1])
+
+
+def query_attention_maps(model: nn.Module, sequence: torch.Tensor, center_indices: torch.Tensor):
+    """Attention maps [B, queries, tokens], per-query scores [B, queries] and logits of a query-readout model."""
+    readout = getattr(model, "query_readout", None)
+    if readout is None:
+        raise ValueError("The model has no query readout")
+    was_training = model.training
+    model.eval()
+    readout.keep_attention = True
+    try:
+        with torch.no_grad():
+            logits = model(sequence, center_indices)["classification_logit"]
+        return readout.last_attention, readout.last_scores, logits
+    finally:
+        readout.keep_attention = False
+        model.train(was_training)
+
+
 class DilatedMetaFormerBlock(nn.Module):
     """Depthwise dilated token mixer plus channel MLP, both residual."""
 
@@ -390,6 +551,7 @@ class DilatedMetaFormerBlock(nn.Module):
         dropout: float = 0.1,
         activation: ActivationName = "relu",
         drop_path: float = 0.0,
+        swiglu: bool = False,
     ) -> None:
         super().__init__()
         padding = dilation * (kernel_size - 1) // 2
@@ -404,13 +566,17 @@ class DilatedMetaFormerBlock(nn.Module):
             groups=channels,
         )
         self.channel_norm = RMSNormChannels(channels)
-        self.channel_mlp = nn.Sequential(
-            nn.Conv1d(channels, expansion * channels, kernel_size=1),
-            make_activation(activation),
-            nn.Dropout(dropout),
-            nn.Conv1d(expansion * channels, channels, kernel_size=1),
-            nn.Dropout(dropout),
-        )
+        if swiglu:
+            # Two thirds of the hidden width keep the parameter count of the plain MLP.
+            self.channel_mlp = SwiGLU(channels, round(2 * expansion * channels / 3), dropout, channels_last=False)
+        else:
+            self.channel_mlp = nn.Sequential(
+                nn.Conv1d(channels, expansion * channels, kernel_size=1),
+                make_activation(activation),
+                nn.Dropout(dropout),
+                nn.Conv1d(expansion * channels, channels, kernel_size=1),
+                nn.Dropout(dropout),
+            )
         self.dropout = nn.Dropout(dropout)
         self.drop_path = DropPath(drop_path)
 
@@ -418,6 +584,23 @@ class DilatedMetaFormerBlock(nn.Module):
         x = x + self.drop_path(self.dropout(self.token_mixer(self.token_activation(self.token_norm(x)))))
         x = x + self.drop_path(self.channel_mlp(self.channel_norm(x)))
         return x
+
+
+def apply_rotary(t: torch.Tensor) -> torch.Tensor:
+    """Rotary position embedding (RoPE, base 10000) on [B, heads, L, head_dim], computed in float32.
+
+    Channel i of the first half and channel i of the second half of every head form a pair that is rotated
+    by the angle position * 10000^(-2i/head_dim); the product of query and key then depends only on the
+    distance between the two positions (and its sign).
+    """
+    length, dim = t.shape[-2], t.shape[-1]
+    with torch.autocast(device_type=t.device.type, enabled=False):
+        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, dim, 2, device=t.device, dtype=torch.float32) / dim))
+        angles = torch.arange(length, device=t.device, dtype=torch.float32)[:, None] * inv_freq[None, :]
+        cos, sin = angles.cos(), angles.sin()
+        first, second = t.float().chunk(2, dim=-1)
+        rotated = torch.cat((first * cos - second * sin, second * cos + first * sin), dim=-1)
+    return rotated.to(t.dtype)
 
 
 class TransformerBlock(nn.Module):
@@ -431,10 +614,17 @@ class TransformerBlock(nn.Module):
         dropout: float = 0.1,
         activation: ActivationName = "relu",
         drop_path: float = 0.0,
+        alibi: bool = False,
+        window: int = 0,
+        swiglu: bool = False,
+        relative_positions: int = 0,
+        rope: bool = False,
     ) -> None:
         super().__init__()
         if channels % num_heads != 0:
             raise ValueError("channels must be divisible by num_heads")
+        if rope and (channels // num_heads) % 2:
+            raise ValueError("rope needs an even channel number per attention head")
         self.norm1 = nn.LayerNorm(channels)
         self.attention = nn.MultiheadAttention(
             embed_dim=channels,
@@ -443,25 +633,90 @@ class TransformerBlock(nn.Module):
             batch_first=True,
         )
         self.norm2 = nn.LayerNorm(channels)
-        self.ffn = nn.Sequential(
-            nn.Linear(channels, ffn_channels),
-            make_activation(activation),
-            nn.Dropout(dropout),
-            nn.Linear(ffn_channels, channels),
-            nn.Dropout(dropout),
-        )
+        if swiglu:
+            self.ffn = SwiGLU(channels, round(2 * ffn_channels / 3), dropout, channels_last=True)
+        else:
+            self.ffn = nn.Sequential(
+                nn.Linear(channels, ffn_channels),
+                make_activation(activation),
+                nn.Dropout(dropout),
+                nn.Linear(ffn_channels, channels),
+                nn.Dropout(dropout),
+            )
         self.drop_path = DropPath(drop_path)
+        self.num_heads = num_heads
+        self.window = window
+        self.rope = rope
+        if alibi:
+            # ALiBi slopes 2^(-8(h+1)/H), symmetric distance penalty (no causal mask).
+            slopes = torch.tensor([2.0 ** (-8.0 * (head + 1) / num_heads) for head in range(num_heads)])
+            self.register_buffer("alibi_slopes", slopes, persistent=False)
+        else:
+            self.alibi_slopes = None
+        if relative_positions:
+            # Learned bias per head and distance |i - j| (0 .. L-1). It starts with the ALiBi values (exactly as the
+            # alibi option) and is then trained: the model starts from the linear decay and learns its own profile.
+            slopes = torch.tensor([2.0 ** (-8.0 * (head + 1) / num_heads) for head in range(num_heads)])
+            distances = torch.arange(relative_positions, dtype=torch.float32)
+            self.relative_bias = nn.Parameter(-slopes[:, None] * distances[None])
+        else:
+            self.relative_bias = None
+
+    def attention_bias(self, length: int, device: torch.device) -> torch.Tensor | None:
+        """Additive attention bias [heads or 1, L, L] for ALiBi, the learned relative bias and/or the local
+        window; None if none of them is on."""
+        if self.alibi_slopes is None and self.relative_bias is None and not self.window:
+            return None
+        positions = torch.arange(length, device=device)
+        distance_index = (positions[None, :] - positions[:, None]).abs()
+        distance = distance_index.to(torch.float32)
+        if self.relative_bias is not None:
+            if length > self.relative_bias.shape[1]:
+                raise ValueError(f"The relative bias covers {self.relative_bias.shape[1]} positions, got {length}")
+            # Table lookup as a product with a one-hot matrix: float32, and the gradient needs no atomic additions.
+            one_hot = F.one_hot(distance_index, self.relative_bias.shape[1]).to(torch.float32)
+            with torch.autocast(device_type=device.type, enabled=False):
+                bias = torch.einsum("hd,ijd->hij", self.relative_bias.float(), one_hot)
+        elif self.alibi_slopes is not None:
+            bias = -self.alibi_slopes.to(device=device, dtype=torch.float32)[:, None, None] * distance[None]
+        else:
+            bias = torch.zeros(1, length, length, device=device)
+        if self.window:
+            bias = bias.masked_fill(distance[None] > self.window, float("-inf"))
+        return bias
+
+    def masked_attention(self, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+        """Self-attention with the weights of self.attention plus an additive bias (or None) and, with rope,
+        rotated queries and keys.
+
+        The bias is cast to the dtype of the projected queries, so it also fits under mixed precision.
+        """
+        batch, length, channels = x.shape
+        heads = self.num_heads
+        q, k, v = F.linear(x, self.attention.in_proj_weight, self.attention.in_proj_bias).chunk(3, dim=-1)
+        q, k, v = (t.reshape(batch, length, heads, channels // heads).transpose(1, 2) for t in (q, k, v))
+        if self.rope:
+            q, k = apply_rotary(q), apply_rotary(k)
+        attended = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=None if bias is None else bias[None].to(q.dtype),
+            dropout_p=self.attention.dropout if self.training else 0.0,
+        )
+        return self.attention.out_proj(attended.transpose(1, 2).reshape(batch, length, channels))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # [B,C,L] -> [B,L,C] for nn.MultiheadAttention
         sequence = x.transpose(1, 2)
         normalized = self.norm1(sequence)
-        attended, _ = self.attention(
-            normalized,
-            normalized,
-            normalized,
-            need_weights=False,
-        )
+        bias = self.attention_bias(sequence.shape[1], sequence.device)
+        if bias is None and not self.rope:
+            attended, _ = self.attention(
+                normalized,
+                normalized,
+                normalized,
+                need_weights=False,
+            )
+        else:
+            attended = self.masked_attention(normalized, bias)
         sequence = sequence + self.drop_path(attended)
         sequence = sequence + self.drop_path(self.ffn(self.norm2(sequence)))
         return sequence.transpose(1, 2)
@@ -496,23 +751,34 @@ class SqueezeExcite(nn.Module):
 
     The squeeze is a global maximum over positions by default (LegNet-Max
     style), optionally the mean; the excitation is a two-layer bottleneck MLP
-    with a sigmoid gate.
+    with a sigmoid gate. With window > 0 the squeeze and the gate are computed
+    per channel and per segment of `window` positions (windowed SE as in
+    LegNet-WE); the same MLP serves every segment.
     """
 
     def __init__(self, channels: int, reduction: int = 4, pool: str = "max",
-                 activation: ActivationName = "relu") -> None:
+                 activation: ActivationName = "relu", window: int = 0) -> None:
         super().__init__()
         if type(reduction) is not int or reduction < 1:
             raise ValueError("se_reduction must be a positive integer")
         if pool not in ("max", "mean"):
             raise ValueError(f"Unknown SE squeeze: {pool}")
         self.pool = pool
+        self.window = window
         hidden = max(1, channels // reduction)
         self.fc1 = nn.Conv1d(channels, hidden, kernel_size=1)
         self.activation = make_activation(activation)
         self.fc2 = nn.Conv1d(hidden, channels, kernel_size=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.window:
+            batch, channels, length = x.shape
+            if length % self.window:
+                raise ValueError(f"se_window {self.window} does not divide the SE stage length {length}")
+            segments = x.reshape(batch, channels, length // self.window, self.window)
+            squeezed = segments.amax(dim=-1) if self.pool == "max" else segments.mean(dim=-1)
+            gate = torch.sigmoid(self.fc2(self.activation(self.fc1(squeezed))))
+            return x * gate.repeat_interleave(self.window, dim=-1)
         squeezed = x.amax(dim=-1, keepdim=True) if self.pool == "max" else x.mean(dim=-1, keepdim=True)
         gate = torch.sigmoid(self.fc2(self.activation(self.fc1(squeezed))))
         return x * gate
@@ -542,18 +808,37 @@ class ModelConfig:
     normalization: NormalizationName = "rmsbatch"
     norm_groups: int = 8
     pooling: PoolingName = "max"
-    pooling_stages: int = 2
+    pooling_stages: int = 2               # 1, 2 or 3: bottleneck tokens of 2, 4 or 8 bp
     se_blocks: bool = False
     se_reduction: int = 4
     se_pool: str = "max"
     stochastic_depth: float = 0.0
+    # Block C options; the defaults reproduce the earlier model exactly.
+    encoder_kernel: int = 5
+    encoder_blocks: int = 2
+    encoder_block: str = "downres"
+    dilated_encoder: bool = False
+    multiscale_readout: bool = False
+    deep_supervision_weight: float = 0.0
+    # Bottleneck options (block C of the experiment plan); the defaults reproduce the earlier model exactly.
+    bottleneck_layout: str = "MMTTM"      # M dilated MetaFormer, T transformer, R biLSTM, C dilated convolution
+    positional_encoding: str = "learned"  # learned | none | alibi | relative (learned bias per head over |i - j|) | rope
+    attention_window: int = 0             # 0: global attention; n: every token attends to +/- n tokens
+    metaformer_kernel: int = 5
+    metaformer_dilated: bool = True       # False: no dilation progression (every MetaFormer at the base dilation)
+    ffn: str = "standard"                 # standard | swiglu
+    query_readout: int = 0                # 0: off; n: n learnable queries read the bottleneck and give the logit
+    bottleneck_skip: float = 0.0          # training only: per sequence, probability of skipping the whole bottleneck
+    se_window: int = 0                    # 0: one SE gate per channel for the whole length; n: per segment of n positions
+    se_stages: str = "all"                # all: SE after the 3 encoder and 3 decoder blocks; encoder: only the encoder
+    random_head: bool = False             # Y01: second classification head (own weights, same features and readout)
 
 
 class HumanTFBindingModel(nn.Module):
     def __init__(self, config: ModelConfig, *, pwm_matrices=None, pwm_manifest=None, pwm_target=None) -> None:
         super().__init__()
-        if config.pooling_stages not in (1, 2):
-            raise ValueError("pooling_stages must be 1 or 2")
+        if config.pooling_stages not in (1, 2, 3) or type(config.pooling_stages) is not int:
+            raise ValueError("pooling_stages must be 1, 2 or 3")
         stride = 2 ** config.pooling_stages
         if config.sequence_length % stride != 0:
             raise ValueError(f"sequence_length must be divisible by {stride} for {config.pooling_stages} pool stage(s)")
@@ -567,6 +852,71 @@ class HumanTFBindingModel(nn.Module):
             raise ValueError("decoder and se_blocks must be true or false")
         if pwm_target is not None and not config.decoder:
             raise ValueError("The PWM auxiliary target needs the decoder (base-resolution features)")
+        if type(config.encoder_kernel) is not int or config.encoder_kernel < 1 or config.encoder_kernel % 2 == 0:
+            raise ValueError("encoder_kernel must be a positive odd integer")
+        if config.encoder_blocks not in (1, 2) or type(config.encoder_blocks) is not int:
+            raise ValueError("encoder_blocks must be 1 or 2")
+        if config.encoder_block not in ("downres", "convnext"):
+            raise ValueError("encoder_block must be 'downres' or 'convnext'")
+        if type(config.dilated_encoder) is not bool or (config.dilated_encoder and config.pooling_stages != 1):
+            raise ValueError("dilated_encoder replaces the second pooling stage and needs pooling_stages 1")
+        if type(config.multiscale_readout) is not bool or (config.multiscale_readout and not config.decoder):
+            raise ValueError("multiscale_readout reads bottleneck and decoder and needs the decoder")
+        if not isinstance(config.bottleneck_layout, str) or set(config.bottleneck_layout) - set("MTRC"):
+            raise ValueError("bottleneck_layout may only contain M, T, R and C")
+        if config.positional_encoding not in ("learned", "none", "alibi", "relative", "rope"):
+            raise ValueError("positional_encoding must be 'learned', 'none', 'alibi', 'relative' or 'rope'")
+        if type(config.attention_window) is not int or config.attention_window < 0:
+            raise ValueError("attention_window must be a nonnegative integer")
+        if (config.positional_encoding in ("alibi", "relative", "rope") or config.attention_window) \
+                and "T" not in config.bottleneck_layout:
+            raise ValueError("alibi, relative, rope and attention_window need a transformer block (T) in "
+                             "bottleneck_layout")
+        if config.positional_encoding == "rope" and (config.encoder_channels[2] // config.transformer_heads) % 2:
+            raise ValueError("rope needs an even channel number per attention head")
+        if type(config.se_window) is not int or config.se_window < 0:
+            raise ValueError("se_window must be a nonnegative integer")
+        if type(config.random_head) is not bool:
+            raise ValueError("random_head must be true or false")
+        if config.random_head and (config.query_readout or config.multiscale_readout):
+            raise ValueError("random_head reads the track of the classification head; it does not combine with "
+                             "query_readout or multiscale_readout")
+        if config.se_stages not in ("all", "encoder"):
+            raise ValueError("se_stages must be 'all' or 'encoder'")
+        if (config.se_window or config.se_stages != "all") and not config.se_blocks:
+            raise ValueError("se_window and se_stages need se_blocks")
+        if config.se_window:
+            # Lengths at the SE positions: after down1, down2, down3 and (with the decoder) after up1, up2, up3.
+            lengths = [config.sequence_length // 2 ** stage
+                       for stage in (1, min(2, config.pooling_stages), config.pooling_stages)]
+            if config.decoder and config.se_stages == "all":
+                lengths += [lengths[1], lengths[0], config.sequence_length]
+            if any(length % config.se_window for length in lengths):
+                raise ValueError(f"se_window {config.se_window} must divide every SE stage length {lengths}")
+        skip = config.bottleneck_skip
+        if isinstance(skip, bool) or not isinstance(skip, (int, float)) or not 0.0 <= skip < 1.0:
+            raise ValueError("bottleneck_skip must be a number in [0, 1)")
+        if skip and not config.bottleneck_layout:
+            raise ValueError("bottleneck_skip needs at least one bottleneck block")
+        if type(config.metaformer_kernel) is not int or config.metaformer_kernel < 1 or config.metaformer_kernel % 2 == 0:
+            raise ValueError("metaformer_kernel must be a positive odd integer")
+        if type(config.metaformer_dilated) is not bool:
+            raise ValueError("metaformer_dilated must be true or false")
+        if config.ffn not in ("standard", "swiglu"):
+            raise ValueError("ffn must be 'standard' or 'swiglu'")
+        if type(config.query_readout) is not int or config.query_readout < 0:
+            raise ValueError("query_readout must be a nonnegative integer")
+        if config.query_readout and (config.classification_readout != "center" or config.multiscale_readout):
+            raise ValueError("query_readout replaces the classification readout; keep classification_readout "
+                             "'center' and multiscale_readout off")
+        weight = config.deep_supervision_weight
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or weight < 0:
+            raise ValueError("deep_supervision_weight must be a nonnegative number")
+        if config.classification_readout not in ("center", "local-logsumexp", "max", "mean", "logsumexp") \
+                and re.fullmatch(r"center-logsumexp-([1-9][0-9]*)", config.classification_readout) is None \
+                and re.fullmatch(r"center-gauss-([1-9][0-9]*)-([1-9][0-9]*)", config.classification_readout) is None \
+                and re.fullmatch(r"center-max-([1-9][0-9]*)", config.classification_readout) is None:
+            raise ValueError(f"Unknown classification readout: {config.classification_readout}")
         self.config = config
         self.readout_stride = 1 if config.decoder else stride
         if not 0.0 <= config.channel_dropout < 1.0:
@@ -605,67 +955,90 @@ class HumanTFBindingModel(nn.Module):
             self.pool = nn.AvgPool1d(kernel_size=2, stride=2)
         else:
             # One learned pooling module per stage (channel counts differ).
-            self.pool = nn.ModuleList([AttentionPool1d(c0)] + ([AttentionPool1d(c1)] if config.pooling_stages == 2 else []))
-        self.down1 = DownresBlock(c0, c1, **block)
-        self.down2 = DownresBlock(c1, c2, **block)
-        self.down3 = DownresBlock(c2, c4, **block)
+            self.pool = nn.ModuleList([AttentionPool1d(channels) for channels in (c0, c1, c2)[:config.pooling_stages]])
+        # dilated_encoder: without the second pooling stage, dilation 2 keeps the receptive field in bp.
+        dilation = 2 if config.dilated_encoder else 1
+
+        def encoder_stage(cin: int, cout: int, stage_dilation: int) -> nn.Module:
+            if config.encoder_block == "convnext":
+                return ConvNeXtDownBlock(cin, cout, blocks=config.encoder_blocks, dilation=stage_dilation,
+                                         drop_path=config.stochastic_depth)
+            return DownresBlock(cin, cout, **block, kernel_size=config.encoder_kernel, dilation=stage_dilation,
+                                blocks=config.encoder_blocks)
+
+        self.down1 = encoder_stage(c0, c1, 1)
+        self.down2 = encoder_stage(c1, c2, dilation)
+        self.down3 = encoder_stage(c2, c4, dilation)
         self.se_down = None
         if config.se_blocks:
             self.se_down = nn.ModuleList([
-                SqueezeExcite(channels, config.se_reduction, config.se_pool, config.activation)
+                SqueezeExcite(channels, config.se_reduction, config.se_pool, config.activation, config.se_window)
                 for channels in (c1, c2, c4)
             ])
 
-        self.position_embedding = nn.Parameter(
-            torch.zeros(1, c4, config.bottleneck_length)
-        )
-        nn.init.trunc_normal_(self.position_embedding, std=0.02)
+        if config.positional_encoding == "learned":
+            self.position_embedding = nn.Parameter(
+                torch.zeros(1, c4, config.bottleneck_length)
+            )
+            nn.init.trunc_normal_(self.position_embedding, std=0.02)
+        else:
+            # The same random draws as the learned embedding, discarded: every later weight and the random
+            # stream of the training start exactly as in the baseline.
+            nn.init.trunc_normal_(torch.empty(1, c4, config.bottleneck_length), std=0.02)
+            self.position_embedding = None
 
-        self.bottleneck = nn.ModuleList(
-            [
-                DilatedMetaFormerBlock(
-                    c4, kernel_size=5, dilation=1, dropout=config.dropout,
-                    activation=config.activation, drop_path=config.stochastic_depth,
-                ),
-                DilatedMetaFormerBlock(
-                    c4, kernel_size=5, dilation=2, dropout=config.dropout,
-                    activation=config.activation, drop_path=config.stochastic_depth,
-                ),
-                TransformerBlock(
+        # Default layout MMTTM: MetaFormer (dilation 1, 2), two transformers, MetaFormer (dilation 4).
+        blocks, metaformers, convolutions = [], 0, 0
+        swiglu = config.ffn == "swiglu"
+        for kind in config.bottleneck_layout:
+            if kind == "M":
+                mixer_dilation = (2 ** metaformers if config.metaformer_dilated else 1) * dilation
+                blocks.append(DilatedMetaFormerBlock(
+                    c4, kernel_size=config.metaformer_kernel, dilation=mixer_dilation, dropout=config.dropout,
+                    activation=config.activation, drop_path=config.stochastic_depth, swiglu=swiglu,
+                ))
+                metaformers += 1
+            elif kind == "T":
+                blocks.append(TransformerBlock(
                     channels=c4,
                     num_heads=config.transformer_heads,
                     ffn_channels=config.transformer_ffn,
                     dropout=config.dropout,
                     activation=config.activation,
                     drop_path=config.stochastic_depth,
-                ),
-                TransformerBlock(
-                    channels=c4,
-                    num_heads=config.transformer_heads,
-                    ffn_channels=config.transformer_ffn,
-                    dropout=config.dropout,
-                    activation=config.activation,
+                    alibi=config.positional_encoding == "alibi",
+                    window=config.attention_window,
+                    swiglu=swiglu,
+                    relative_positions=config.bottleneck_length if config.positional_encoding == "relative" else 0,
+                    rope=config.positional_encoding == "rope",
+                ))
+            elif kind == "R":
+                blocks.append(RecurrentBlock(c4, dropout=config.dropout, drop_path=config.stochastic_depth))
+            else:
+                blocks.append(DilatedConvBlock(
+                    c4, dilation=(2 ** convolutions) * dilation, dropout=config.dropout, activation=config.activation,
                     drop_path=config.stochastic_depth,
-                ),
-                DilatedMetaFormerBlock(
-                    c4, kernel_size=5, dilation=4, dropout=config.dropout,
-                    activation=config.activation, drop_path=config.stochastic_depth,
-                ),
-            ]
-        )
+                ))
+                convolutions += 1
+        self.bottleneck = nn.ModuleList(blocks)
 
         self.se_up = None
         if config.decoder:
-            self.up1 = UpresBlock(c4, c2, upsample=False, **block)
-            # With a single pooling stage the second decoder block stays at the
-            # bottleneck resolution; only the last block returns to 256 bp.
-            self.up2 = UpresBlock(c2, c1, upsample=(config.pooling_stages == 2), **block)
+            # The first decoder block upsamples only after a third pooling stage (8 bp tokens). With a single
+            # pooling stage the second block stays at the bottleneck resolution; the last returns to 256 bp.
+            self.up1 = UpresBlock(c4, c2, upsample=(config.pooling_stages == 3), **block)
+            self.up2 = UpresBlock(c2, c1, upsample=(config.pooling_stages >= 2), **block)
             self.up3 = UpresBlock(c1, c0, **block)
-            if config.se_blocks:
+            if config.se_blocks and config.se_stages == "all":
                 self.se_up = nn.ModuleList([
-                    SqueezeExcite(channels, config.se_reduction, config.se_pool, config.activation)
+                    SqueezeExcite(channels, config.se_reduction, config.se_pool, config.activation, config.se_window)
                     for channels in (c2, c1, c0)
                 ])
+            elif config.se_blocks:
+                # SE only in the encoder: the same random draws as the decoder SE, discarded, so every later
+                # weight starts exactly as with SE after all six blocks.
+                for channels in (c2, c1, c0):
+                    SqueezeExcite(channels, config.se_reduction, config.se_pool, config.activation, config.se_window)
             head_channels = c0
         else:
             # No decoder: the heads read the bottleneck directly (stride 4 or 2
@@ -686,6 +1059,30 @@ class HumanTFBindingModel(nn.Module):
                 raise ValueError("pwm_target_weight must be a positive number")
             self.pwm_target = PWMTargetHead(c0, matrices, manifest)
             self.pwm_target_weight = float(weight)
+        # Block C heads on the bottleneck, registered last (earlier parameters keep their order).
+        self.bottleneck_head = nn.Conv1d(c4, 1, kernel_size=1) if config.multiscale_readout else None
+        self.deep_supervision_head = (nn.Conv1d(c4, 1, kernel_size=1)
+                                      if config.deep_supervision_weight > 0 else None)
+        # Query readout (C13), registered last: replaces the classification readout when on.
+        self.query_readout = (QueryReadout(c4, config.query_readout, config.transformer_heads, config.transformer_ffn,
+                                           config.dropout, config.activation)
+                              if config.query_readout else None)
+        # Second classification head (Y01), registered last: built like classification_head, own weights, same
+        # features and readout. Its initial weights come from an own generator and the global random state is put
+        # back, so every other parameter starts as without it and the random stream of sampler and dropout does
+        # not move. active_head "random" makes forward() return its logit as classification_logit (evaluation).
+        self.random_head = None
+        self.active_head = None
+        if config.random_head:
+            state = torch.random.get_rng_state()
+            self.random_head = nn.Conv1d(head_channels, 1, kernel_size=1)
+            torch.random.set_rng_state(state)
+            generator = torch.Generator().manual_seed(
+                int.from_bytes(hashlib.sha256(b"random_head" + state.numpy().tobytes()).digest()[:7], "little"))
+            bound = 1.0 / math.sqrt(head_channels)       # the default bound of nn.Conv1d for weight and bias
+            with torch.no_grad():
+                for parameter in (self.random_head.weight, self.random_head.bias):
+                    parameter.copy_((torch.rand(parameter.shape, generator=generator) * 2.0 - 1.0) * bound)
 
     def _pool(self, x: torch.Tensor, stage: int) -> torch.Tensor:
         if isinstance(self.pool, nn.ModuleList):
@@ -711,6 +1108,29 @@ class HumanTFBindingModel(nn.Module):
                 raise ValueError("Local readout requires at least 64 positions")
             start = (track.shape[1] - width) // 2
             return torch.logsumexp(track[:, start:start + width], dim=1) - math.log(width)
+        match = re.fullmatch(r"center-logsumexp-([1-9][0-9]*)", mode)
+        if match:
+            # LogSumExp over +/-radius positions around the readout centre.
+            radius = int(match.group(1))
+            offsets = torch.arange(-radius, radius + 1, device=track.device)
+            positions = (center_indices[:, None] + offsets[None, :]).clamp(0, track.shape[1] - 1)
+            return torch.logsumexp(track.gather(1, positions), dim=1) - math.log(2 * radius + 1)
+        match = re.fullmatch(r"center-max-([1-9][0-9]*)", mode)
+        if match:
+            # Hard maximum over +/-radius positions around the readout centre.
+            radius = int(match.group(1))
+            offsets = torch.arange(-radius, radius + 1, device=track.device)
+            positions = (center_indices[:, None] + offsets[None, :]).clamp(0, track.shape[1] - 1)
+            return track.gather(1, positions).amax(dim=1)
+        match = re.fullmatch(r"center-gauss-([1-9][0-9]*)-([1-9][0-9]*)", mode)
+        if match:
+            # LogSumExp over +/-radius positions with fixed Gaussian weights (sum 1): a small sigma approaches
+            # the centre readout, a large sigma the uniform window of center-logsumexp-<radius>.
+            radius, sigma = int(match.group(1)), float(match.group(2))
+            offsets = torch.arange(-radius, radius + 1, device=track.device)
+            positions = (center_indices[:, None] + offsets[None, :]).clamp(0, track.shape[1] - 1)
+            log_weights = torch.log_softmax(-(offsets.to(track.dtype) ** 2) / (2.0 * sigma ** 2), dim=0)
+            return torch.logsumexp(track.gather(1, positions) + log_weights[None, :], dim=1)
         if mode == "max":
             return track.max(dim=1).values
         if mode == "mean":
@@ -734,17 +1154,29 @@ class HumanTFBindingModel(nn.Module):
         if self.se_down is not None:
             x = self.se_down[0](x)
         skip1 = x
-        x = self.down2(self._pool(x, 1) if self.config.pooling_stages == 2 else x)  # [B, 96, 64] (or 128)
+        x = self.down2(self._pool(x, 1) if self.config.pooling_stages >= 2 else x)  # [B, 96, 64] (or 128)
         if self.se_down is not None:
             x = self.se_down[1](x)
         skip2 = x
-        x = self.down3(x)                                # [B,128, 64]; no third pooling
+        x = self.down3(self._pool(x, 2) if self.config.pooling_stages == 3 else x)  # [B,128, 64] (or 32)
         if self.se_down is not None:
             x = self.se_down[2](x)
 
-        x = x + self.position_embedding
+        bottleneck_input = x
+        if self.position_embedding is not None:
+            x = x + self.position_embedding
+        else:
+            # Same dtype as after adding the embedding: under autocast float32, as in the baseline.
+            x = x.to(torch.promote_types(x.dtype, self.classification_head.weight.dtype))
         for block in self.bottleneck:
             x = block(x)
+        if self.config.bottleneck_skip and self.training:
+            # Per sequence, with probability bottleneck_skip, the decoder gets the encoder output itself (no
+            # position embedding, no bottleneck block, as without a bottleneck). No rescaling: training sees
+            # exactly "with" and "without" the bottleneck, evaluation always uses it.
+            skipped = torch.rand(x.shape[0], 1, 1, device=x.device) < self.config.bottleneck_skip
+            x = torch.where(skipped, bottleneck_input.to(x.dtype), x)
+        bottleneck_features = x
 
         if self.config.decoder:
             x = self.up1(x, skip2)                       # [B, 96, 64]
@@ -768,9 +1200,17 @@ class HumanTFBindingModel(nn.Module):
             regression_track = F.interpolate(
                 regression_track[:, None], scale_factor=self.readout_stride, mode="nearest"
             ).squeeze(1)
-        classification_logit = self.classify_track(
-            classification_track, center_indices // self.readout_stride
-        )
+        if self.query_readout is not None:
+            classification_logit = self.query_readout(bottleneck_features)
+        else:
+            classification_logit = self.classify_track(
+                classification_track, center_indices // self.readout_stride
+            )
+        bottleneck_centers = center_indices // (2 ** self.config.pooling_stages)
+        if self.bottleneck_head is not None:
+            # Multi-scale readout: bottleneck and decoder logits are added (a linear head on both).
+            classification_logit = classification_logit + self.gather_positions(
+                self.bottleneck_head(bottleneck_features).squeeze(1), bottleneck_centers)
         result = {
             "classification_track": classification_track,
             "classification_logit": classification_logit,
@@ -779,6 +1219,19 @@ class HumanTFBindingModel(nn.Module):
         }
         if self.pwm_target is not None:
             result["auxiliary_loss"] = self.pwm_target_weight * self.pwm_target(x, sequence)
+        if self.deep_supervision_head is not None and self.training:
+            result["auxiliary_logit"] = self.gather_positions(
+                self.deep_supervision_head(bottleneck_features).squeeze(1), bottleneck_centers)
+            result["auxiliary_logit_weight"] = float(self.config.deep_supervision_weight)
+        if self.random_head is not None:
+            random_logit = self.classify_track(
+                self.random_head(x).squeeze(1), center_indices // self.readout_stride)
+            if self.active_head == "random":
+                result["classification_logit"] = random_logit
+            elif self.active_head is None:
+                result["random_classification_logit"] = random_logit
+            else:
+                raise ValueError(f"Unknown active_head {self.active_head!r}")
         return result
 
 
@@ -1114,3 +1567,31 @@ def count_parameters(model: nn.Module) -> tuple[int, int]:
     total = sum(parameter.numel() for parameter in model.parameters())
     trainable = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
     return total, trainable
+
+
+# D17c: single-layer CNN baseline (one convolution, global max over positions, linear output).
+# ------------------------------------------------------------------------
+
+class SingleLayerCNN(nn.Module):
+    """Conv1d(4 -> filters, kernel_width) without padding, ReLU, global max over positions, Linear(filters -> 1)."""
+
+    def __init__(self, config: ModelConfig, filters: int, kernel_width: int) -> None:
+        super().__init__()
+        if kernel_width > config.sequence_length:
+            raise ValueError("cnn1: kernel_width exceeds the input length")
+        self.config = config
+        self.conv = nn.Conv1d(4, filters, kernel_width)
+        self.output = nn.Linear(filters, 1)
+
+    def forward(self, x: torch.Tensor, center_indices: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+        if x.ndim != 3 or x.shape[1] != 4:
+            raise ValueError("cnn1 expects one-hot [B,4,L] in A,C,G,T order")
+        hidden = F.relu(self.conv(x)).amax(dim=-1)
+        return {"classification_logit": self.output(hidden).squeeze(-1)}
+
+
+def cnn1(context, model_config=None, *, filters: int = 128, kernel_width: int = 15, **params):
+    """D17c baseline model; the input length comes from sequence_length as for maa, the rest of the recipe is 01's."""
+    if type(filters) is not int or filters < 1 or type(kernel_width) is not int or kernel_width < 1:
+        raise ValueError("cnn1: filters and kernel_width must be positive integers")
+    return SingleLayerCNN(_maa_config(model_config, params), filters, kernel_width)
