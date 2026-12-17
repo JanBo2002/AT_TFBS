@@ -1,0 +1,36 @@
+{
+ "id": "2026-11-19_c14_c17_original_k21",
+ "state": "Original-/Middle-Stand, nach dem K21-Update",
+ "statement": "K21-Update: data.py 5.10.0-typed-mining und training.py 5.17.0-typed-mining können Hard-Negative-Mining je Negativtyp bei negative_mix (K21) und werten EMA-Varianten bei negative_variant mit denselben vier Auswertungen aus wie das Hauptmodell (<Variante>, <Variante>_nur_random, _nur_aliens, _nur_shades; K20, K21). Für jede Config, die keine dieser beiden Kombinationen nutzt, rechnen sie bit-gleich zu den hier genannten früheren Fassungen (globales Mining wie K15/K18, EMA wie K11-K19, Typen ohne Mining wie N1/N6, alle Negativen wie N2/N3); beide Kombinationen brachen vorher mit ValueError ab. Zulässig sind alle Mischungen der aktuellen Fassungen mit den hier genannten früheren. Übernommen aus 2026-11-19_c14_c17_original.json: model.py mit relativem Distanz-Bias und Bottleneck-Skip rechnet für jede Config, die im Original-/Middle-Stand lief, bit-gleich; neu sind nur Optionen, die eine Config ausdrücklich setzen muss (positional_encoding relative, bottleneck_skip). Zulässig sind alle Mischungen der aktuellen Fassungen mit den hier genannten früheren Fassungen.",
+ "evidence": "Testwelt 2026-12-09: Sampler alt = neu (Typen ohne Mining, globales Mining, alle Negativen); Kleinläufe alt = neu (Gewichte, Vorhersagen, Testmetriken, Verlauf ohne Zeiten) für den Weg von K18 ohne und mit EMA, N6 und N3; Typ-Mining mit festen Anteilen je Batch; Läufe wie K20 und K21 mit EMA und 16 Auswertungen je Testsatz; Sampler-Regression des Installers beim Einspielen. Früher: Regressionstest des Installers (alle Configs bit-gleich), 19.11.2026.",
+ "files": {
+  "run_experiment.py": {
+   "sha256": "bfccdef0aaa8c42d62b567c93dbf70fcb96bb13ab7bfff89993811f89645f957",
+   "equivalent": [
+    {
+     "sha256": "a00f21d49fdc64d546c5c1f40f60e0da3bf2ab1f4c95cfa7cd05c1654bea24bd",
+     "ref": "2026-11-19_c14_c17/run_experiment.py.middle",
+     "version": "middle"
+    }
+   ]
+  },
+  "data.py": {
+   "sha256": "4b59b01525be6aeff388af707fbb55922bd7df377300717e3ca2c04c92125035",
+   "equivalent": [
+    {
+     "ref": "2026-12-09_k21/data.py.vorher",
+     "sha256": "3355e3fc6e3e0528c534013e3f52f997a622e966ff5dfdf76e8f7d8303545be9"
+    }
+   ]
+  },
+  "training.py": {
+   "sha256": "c9379192bca45d7af38a4a55e17aeb4f7ff2f2de6983cb904f0e191279e33af7",
+   "equivalent": [
+    {
+     "ref": "2026-12-09_k21/training.py.vorher",
+     "sha256": "bb3d71c374f13d2a31fb949b539bd1d2fcc3b8eb45c2f7a1ced7d269735c18b2"
+    }
+   ]
+  }
+ }
+}

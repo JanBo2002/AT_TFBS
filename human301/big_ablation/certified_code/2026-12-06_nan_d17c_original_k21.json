@@ -1,0 +1,132 @@
+{
+ "id": "2026-12-06_nan_d17c_original_k21",
+ "state": "Original-/Middle-Stand, nach dem K21-Update",
+ "statement": "K21-Update: data.py 5.10.0-typed-mining und training.py 5.17.0-typed-mining können Hard-Negative-Mining je Negativtyp bei negative_mix (K21) und werten EMA-Varianten bei negative_variant mit denselben vier Auswertungen aus wie das Hauptmodell (<Variante>, <Variante>_nur_random, _nur_aliens, _nur_shades; K20, K21). Für jede Config, die keine dieser beiden Kombinationen nutzt, rechnen sie bit-gleich zu den hier genannten früheren Fassungen (globales Mining wie K15/K18, EMA wie K11-K19, Typen ohne Mining wie N1/N6, alle Negativen wie N2/N3); beide Kombinationen brachen vorher mit ValueError ab. Zulässig sind alle Mischungen der aktuellen Fassungen mit den hier genannten früheren. Übernommen aus 2026-12-06_nan_d17c_original.json: training.py mit NaN-Update rechnet für jede Config, die im Original-/Middle-Stand, im N1-, N1b-, N2-, K11- oder D17c-Stand sowie im D14-Stand lief, bit-gleich, solange keine Vorhersage der Auswertung nicht endlich ist. Nur dann, also genau dort, wo der bisherige Code mit 'Input contains NaN' abbrach, rechnet es die betroffenen Fenster in fp32 neu (Validierung, Endauswertung, Test, Hard-Negative-Mining); solche Läufe vermerken das in run.json und erscheinen beim Sammeln mit gefüllter Spalte abweichung. Sonst nur SCRIPT_VERSION. model.py im D17c-Stand (Builder cnn1 angehängt). Zulässig sind alle Mischungen der aktuellen Fassungen mit den hier genannten früheren.",
+ "evidence": "Testwelt 2026-12-09: Sampler alt = neu (Typen ohne Mining, globales Mining, alle Negativen); Kleinläufe alt = neu (Gewichte, Vorhersagen, Testmetriken, Verlauf ohne Zeiten) für den Weg von K18 ohne und mit EMA, N6 und N3; Typ-Mining mit festen Anteilen je Batch; Läufe wie K20 und K21 mit EMA und 16 Auswertungen je Testsatz; Sampler-Regression des Installers beim Einspielen. Früher: Regressionstest des Installers (alle Configs: Modell bit-gleich, Datenfabrik, aufgelöste Trainingsargumente, Sampler-Batches und Parameter gleich); Funktionstests mit erzwungener Mischpräzision (Auswertung und Mining ohne Überlauf alt gegen neu bit-gleich, nachgestellter fp16-Überlauf nur im Eval-Modus, nur betroffene Fenster neu gerechnet); Ende-zu-Ende in der Testwelt (01- und D14-Kopie alt gegen neu gleich; K6-Kopie mit eingeschleustem Überlauf läuft durch und vermerkt die Abweichung), 06.12.2026.",
+ "files": {
+  "data.py": {
+   "sha256": "4b59b01525be6aeff388af707fbb55922bd7df377300717e3ca2c04c92125035",
+   "equivalent": [
+    {
+     "ref": "2026-12-09_k21/data.py.vorher",
+     "sha256": "3355e3fc6e3e0528c534013e3f52f997a622e966ff5dfdf76e8f7d8303545be9"
+    },
+    {
+     "ref": "2026-12-06_nan/data.py.n1b",
+     "sha256": "a7cd69b61f49c4a11704c6342844ecf8940d65745ae0dfe55743fd007f6ebb29"
+    },
+    {
+     "ref": "2026-12-06_nan/data.py.n1",
+     "sha256": "d7bf543111e7040cc1f7dade5ebc3f2e515ada9456c7af22df008f2b7c4f63ce"
+    },
+    {
+     "ref": "2026-12-06_nan/data.py.r01_r07",
+     "sha256": "65a3a303e2a466cddac3318b65aff75c8d5e1f16ac89d04790477871b9f0f177"
+    },
+    {
+     "ref": "2026-12-06_nan/data.py.blockc",
+     "sha256": "6c0fa250a7d28908dbef8e9bfb2a635c4881d5fe33fa09865e23827ae322787e"
+    },
+    {
+     "ref": "2026-12-06_nan/data.py.pwmsplit",
+     "sha256": "bab35d9093c9b3a6a69a0173105f6f42f7a7e88eeb5565ca997924738839a999"
+    },
+    {
+     "ref": "2026-12-06_nan/data.py.blockb",
+     "sha256": "51265f5843b7d7d827d7a0385bbfe00eee6323383a69da7fd6058073faf7ae7a"
+    },
+    {
+     "ref": "2026-12-06_nan/data.py.orig",
+     "sha256": "1bae52b69c2d3a05bdb7b8098898ce0847c7fb967e34f31bdb48e326d0e2df50"
+    }
+   ]
+  },
+  "model.py": {
+   "sha256": "24b75ca07c0abdb84eb7aa51307dabb8add79c56c71df6696bd2c573be76efbf",
+   "equivalent": [
+    {
+     "ref": "2026-12-06_nan/model.py.k11",
+     "sha256": "8ebae44a6c43dcfd4c4fd01d6fff2113a94e4f6b7dfa806d3edfa2ba0e5b1eb2"
+    },
+    {
+     "ref": "2026-12-06_nan/model.py.c14_c17",
+     "sha256": "c844ecd05ae8efcd9c6672a6eb30641c8d4d38febd77855dac3f24b68d0603b6"
+    },
+    {
+     "ref": "2026-12-06_nan/model.py.c01_c13",
+     "sha256": "cae84dffaa1ea947123e8ad9123b7f51601ce4d3adfdbbdddae31c78444dfce3"
+    },
+    {
+     "ref": "2026-12-06_nan/model.py.readout",
+     "sha256": "a02a62e2fee5cb25a333a5a2608a3d4bf422054f9c63d4c56436421e21b36c46"
+    },
+    {
+     "ref": "2026-12-06_nan/model.py.blockc",
+     "sha256": "038cc63bc9b1b270b5e91ee5a0922a2791be71d86bf0400737bbecfccba9c57a"
+    },
+    {
+     "ref": "2026-12-06_nan/model.py.blockb",
+     "sha256": "5839dae12329736367dc032349327ab5edea38a6d94200d3ebdd4ab522bfc61b"
+    },
+    {
+     "ref": "2026-12-06_nan/model.py.orig",
+     "sha256": "b8766dbbe7dfbe1b7f29ac45939933a2b29f6bdd7e56ef9da316b1e1ec04b497"
+    }
+   ]
+  },
+  "run_experiment.py": {
+   "sha256": "bfccdef0aaa8c42d62b567c93dbf70fcb96bb13ab7bfff89993811f89645f957",
+   "equivalent": [
+    {
+     "ref": "2026-12-06_nan/run_experiment.py.middle",
+     "sha256": "a00f21d49fdc64d546c5c1f40f60e0da3bf2ab1f4c95cfa7cd05c1654bea24bd"
+    }
+   ]
+  },
+  "training.py": {
+   "sha256": "c9379192bca45d7af38a4a55e17aeb4f7ff2f2de6983cb904f0e191279e33af7",
+   "equivalent": [
+    {
+     "ref": "2026-12-09_k21/training.py.vorher",
+     "sha256": "bb3d71c374f13d2a31fb949b539bd1d2fcc3b8eb45c2f7a1ced7d269735c18b2"
+    },
+    {
+     "ref": "2026-12-06_nan/training.py.d14",
+     "sha256": "af04325be6c99392a96622abde6886240d787e3cae8eb14ec59d7803df69af2a"
+    },
+    {
+     "ref": "2026-12-06_nan/training.py.k11",
+     "sha256": "ae349591965a813b46f902f97219e6819767297dc27e51839d8145736c563f03"
+    },
+    {
+     "ref": "2026-12-06_nan/training.py.n2",
+     "sha256": "31a5f76d2e3e9d5ccd2a571ca3984a8d4d6377a3615699069b91e3e541ec6119"
+    },
+    {
+     "ref": "2026-12-06_nan/training.py.n1",
+     "sha256": "52e4aa874cb5211fb043105d9b831b97855ce784ce1b77be100433157983c0dc"
+    },
+    {
+     "ref": "2026-12-06_nan/training.py.r01_r07",
+     "sha256": "d4581e636b02b63ff1f4e06b89141e320697808e4693026f3144593f462f85de"
+    },
+    {
+     "ref": "2026-12-06_nan/training.py.b25_c19",
+     "sha256": "0664506bcd0f0c15ce4279e06c76825fa982361ca659ca2d95c49303e1b48280"
+    },
+    {
+     "ref": "2026-12-06_nan/training.py.blockc",
+     "sha256": "d459e4abc20252a40760538cb7d1e7b1d8527da93502b8673593125e917c28a2"
+    },
+    {
+     "ref": "2026-12-06_nan/training.py.blockb",
+     "sha256": "98667ae8b452e7a784e7b5213d5d557026d5c0db1daa2038f9748899c5dee83f"
+    },
+    {
+     "ref": "2026-12-06_nan/training.py.middle",
+     "sha256": "312697726b98b03b5dff763a8892a0383beab1022adccf1c8155bce733870383"
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,68 @@
+{
+  "id": "2026-11-13_splitcheck",
+  "state": "Block-C-, Block-B-, PWM-Split- bzw. A30-Stand",
+  "statement": "data.py mit Split-Pr\u00fcfsummen rechnet f\u00fcr jede Config, die im Block-C-, Block-B-, PWM-Split- bzw. A30-Stand lief, bit-gleich; ge\u00e4ndert ist nur die Pr\u00fcfung der Split-Caches beim Einreichen und bei der Planung (Pr\u00fcfvermerke mit SHA-256 statt erneuter vollst\u00e4ndiger Pr\u00fcfung). Zul\u00e4ssig sind alle Mischungen der aktuellen Fassungen mit den hier genannten fr\u00fcheren Fassungen.",
+  "evidence": "Regressionstest des Installers (alle Configs bit-gleich) und Probetraining einer split_v2-Config in der Simulation (bit-gleich zum bisherigen Lauf), 13.11.2026.",
+  "files": {
+    "data.py": {
+      "sha256": "65a3a303e2a466cddac3318b65aff75c8d5e1f16ac89d04790477871b9f0f177",
+      "equivalent": [
+        {
+          "sha256": "6c0fa250a7d28908dbef8e9bfb2a635c4881d5fe33fa09865e23827ae322787e",
+          "ref": "2026-11-13_splitcheck/data.py.blockc",
+          "version": "blockc"
+        },
+        {
+          "sha256": "bab35d9093c9b3a6a69a0173105f6f42f7a7e88eeb5565ca997924738839a999",
+          "ref": "2026-11-13_splitcheck/data.py.pwmsplit",
+          "version": "pwmsplit"
+        },
+        {
+          "sha256": "51265f5843b7d7d827d7a0385bbfe00eee6323383a69da7fd6058073faf7ae7a",
+          "ref": "2026-11-13_splitcheck/data.py.blockb",
+          "version": "blockb"
+        }
+      ]
+    },
+    "model.py": {
+      "sha256": "038cc63bc9b1b270b5e91ee5a0922a2791be71d86bf0400737bbecfccba9c57a",
+      "equivalent": [
+        {
+          "sha256": "5839dae12329736367dc032349327ab5edea38a6d94200d3ebdd4ab522bfc61b",
+          "ref": "2026-11-13_splitcheck/model.py.blockb",
+          "version": "blockb"
+        },
+        {
+          "sha256": "77c6008e4aded24c12bb171a1667e75fbf2b6a68bd802fc3ecd39db521f64aa6",
+          "ref": "2026-11-13_splitcheck/model.py.a30",
+          "version": "a30"
+        }
+      ]
+    },
+    "training.py": {
+      "sha256": "d459e4abc20252a40760538cb7d1e7b1d8527da93502b8673593125e917c28a2",
+      "equivalent": [
+        {
+          "sha256": "98667ae8b452e7a784e7b5213d5d557026d5c0db1daa2038f9748899c5dee83f",
+          "ref": "2026-11-13_splitcheck/training.py.blockb",
+          "version": "blockb"
+        },
+        {
+          "sha256": "587304d527c7549ee18e5704f9daff06d6f0dd8e88713c3f7885598e16e2a8d3",
+          "ref": "2026-11-13_splitcheck/training.py.a30",
+          "version": "a30"
+        }
+      ]
+    },
+    "run_experiment.py": {
+      "sha256": "bfccdef0aaa8c42d62b567c93dbf70fcb96bb13ab7bfff89993811f89645f957",
+      "equivalent": [
+        {
+          "sha256": "a00f21d49fdc64d546c5c1f40f60e0da3bf2ab1f4c95cfa7cd05c1654bea24bd",
+          "ref": "2026-11-13_splitcheck/run_experiment.py.middle",
+          "version": "middle"
+        }
+      ]
+    }
+  }
+}

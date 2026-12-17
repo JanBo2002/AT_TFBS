@@ -313,15 +313,18 @@ class DownresBlock(nn.Module):
         kernel_size: int = 5,
         dilation: int = 1,
         blocks: int = 2,
+        depthwise: bool = False,
     ) -> None:
         super().__init__()
         self.first = ConvBlock(
             in_channels, out_channels, kernel_size=kernel_size, dilation=dilation, activation=activation,
             norm=norm, norm_groups=norm_groups,
+            groups=in_channels if depthwise and in_channels == out_channels else 1,
         )
         self.second = ConvBlock(
             out_channels, out_channels, kernel_size=kernel_size, dilation=dilation, activation=activation,
             norm=norm, norm_groups=norm_groups,
+            groups=out_channels if depthwise else 1,
         ) if blocks == 2 else None
         self.out_channels = out_channels
         # Stochastic depth only on true identity residuals: the channel-changing
@@ -552,8 +555,11 @@ class DilatedMetaFormerBlock(nn.Module):
         activation: ActivationName = "relu",
         drop_path: float = 0.0,
         swiglu: bool = False,
+        token_mixing: str = "depthwise",
     ) -> None:
         super().__init__()
+        if token_mixing not in ("depthwise", "full"):
+            raise ValueError(f"Unknown metaformer_token_mixing: {token_mixing!r}")
         padding = dilation * (kernel_size - 1) // 2
         self.token_norm = RMSNormChannels(channels)
         self.token_activation = make_activation(activation)
@@ -563,7 +569,7 @@ class DilatedMetaFormerBlock(nn.Module):
             kernel_size=kernel_size,
             padding=padding,
             dilation=dilation,
-            groups=channels,
+            groups=channels if token_mixing == "depthwise" else 1,
         )
         self.channel_norm = RMSNormChannels(channels)
         if swiglu:
@@ -817,6 +823,7 @@ class ModelConfig:
     encoder_kernel: int = 5
     encoder_blocks: int = 2
     encoder_block: str = "downres"
+    encoder_depthwise: bool = False   # True: every encoder convolution with equal in/out channels gets groups = channels
     dilated_encoder: bool = False
     multiscale_readout: bool = False
     deep_supervision_weight: float = 0.0
@@ -826,6 +833,7 @@ class ModelConfig:
     attention_window: int = 0             # 0: global attention; n: every token attends to +/- n tokens
     metaformer_kernel: int = 5
     metaformer_dilated: bool = True       # False: no dilation progression (every MetaFormer at the base dilation)
+    metaformer_token_mixing: str = "depthwise"  # depthwise: groups = channels; full: groups = 1 (dense token mixer)
     ffn: str = "standard"                 # standard | swiglu
     query_readout: int = 0                # 0: off; n: n learnable queries read the bottleneck and give the logit
     bottleneck_skip: float = 0.0          # training only: per sequence, probability of skipping the whole bottleneck
@@ -964,7 +972,7 @@ class HumanTFBindingModel(nn.Module):
                 return ConvNeXtDownBlock(cin, cout, blocks=config.encoder_blocks, dilation=stage_dilation,
                                          drop_path=config.stochastic_depth)
             return DownresBlock(cin, cout, **block, kernel_size=config.encoder_kernel, dilation=stage_dilation,
-                                blocks=config.encoder_blocks)
+                                blocks=config.encoder_blocks, depthwise=config.encoder_depthwise)
 
         self.down1 = encoder_stage(c0, c1, 1)
         self.down2 = encoder_stage(c1, c2, dilation)
@@ -996,6 +1004,7 @@ class HumanTFBindingModel(nn.Module):
                 blocks.append(DilatedMetaFormerBlock(
                     c4, kernel_size=config.metaformer_kernel, dilation=mixer_dilation, dropout=config.dropout,
                     activation=config.activation, drop_path=config.stochastic_depth, swiglu=swiglu,
+                    token_mixing=config.metaformer_token_mixing,
                 ))
                 metaformers += 1
             elif kind == "T":

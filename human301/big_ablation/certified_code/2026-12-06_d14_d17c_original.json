@@ -1,0 +1,120 @@
+{
+ "id": "2026-12-06_d14_d17c_original",
+ "state": "Original-/Middle-Stand",
+ "statement": "training.py D14 rechnet für jede Config, die im Original-/Middle-Stand, im N1-, N1b-, N2-, K11- oder D17c-Stand lief, bit-gleich. Neu ist nur fitting.params.checkpoint_extra_objectives (val_loss, val_auroc: die Epoche mit dem kleinsten Val-Loss bzw. der größten Val-AUROC bis zum Stopp, als eigene Auswertungen ckpt_val_loss/ckpt_val_auroc mit eigener Schwelle; liest nur mit) sowie SCRIPT_VERSION. model.py im D17c-Stand (Builder cnn1 angehängt). Zulässig sind alle Mischungen der aktuellen Fassungen mit den hier genannten früheren.",
+ "evidence": "Regressionstest des Installers (alle Configs: Modell bit-gleich, Datenfabrik, aufgelöste Trainingsargumente, Sampler-Batches und Parameter gleich), Ende-zu-Ende in der Testwelt (alter gegen neuer Code: 01-, D07-, K11-, K14- und D24-Kopien mit gleichen Gewichten, Verläufen und Vorhersagen; D14-Kopie mit gleichem Trainings-Loss und gleicher Standard-Auswertung wie die 01-Kopie), 06.12.2026.",
+ "files": {
+  "data.py": {
+   "sha256": "3355e3fc6e3e0528c534013e3f52f997a622e966ff5dfdf76e8f7d8303545be9",
+   "equivalent": [
+    {
+     "ref": "2026-12-06_d14/data.py.n1b",
+     "sha256": "a7cd69b61f49c4a11704c6342844ecf8940d65745ae0dfe55743fd007f6ebb29"
+    },
+    {
+     "ref": "2026-12-06_d14/data.py.n1",
+     "sha256": "d7bf543111e7040cc1f7dade5ebc3f2e515ada9456c7af22df008f2b7c4f63ce"
+    },
+    {
+     "ref": "2026-12-06_d14/data.py.r01_r07",
+     "sha256": "65a3a303e2a466cddac3318b65aff75c8d5e1f16ac89d04790477871b9f0f177"
+    },
+    {
+     "ref": "2026-12-06_d14/data.py.blockc",
+     "sha256": "6c0fa250a7d28908dbef8e9bfb2a635c4881d5fe33fa09865e23827ae322787e"
+    },
+    {
+     "ref": "2026-12-06_d14/data.py.pwmsplit",
+     "sha256": "bab35d9093c9b3a6a69a0173105f6f42f7a7e88eeb5565ca997924738839a999"
+    },
+    {
+     "ref": "2026-12-06_d14/data.py.blockb",
+     "sha256": "51265f5843b7d7d827d7a0385bbfe00eee6323383a69da7fd6058073faf7ae7a"
+    },
+    {
+     "ref": "2026-12-06_d14/data.py.orig",
+     "sha256": "1bae52b69c2d3a05bdb7b8098898ce0847c7fb967e34f31bdb48e326d0e2df50"
+    }
+   ]
+  },
+  "model.py": {
+   "sha256": "24b75ca07c0abdb84eb7aa51307dabb8add79c56c71df6696bd2c573be76efbf",
+   "equivalent": [
+    {
+     "ref": "2026-12-06_d14/model.py.k11",
+     "sha256": "8ebae44a6c43dcfd4c4fd01d6fff2113a94e4f6b7dfa806d3edfa2ba0e5b1eb2"
+    },
+    {
+     "ref": "2026-12-06_d14/model.py.c14_c17",
+     "sha256": "c844ecd05ae8efcd9c6672a6eb30641c8d4d38febd77855dac3f24b68d0603b6"
+    },
+    {
+     "ref": "2026-12-06_d14/model.py.c01_c13",
+     "sha256": "cae84dffaa1ea947123e8ad9123b7f51601ce4d3adfdbbdddae31c78444dfce3"
+    },
+    {
+     "ref": "2026-12-06_d14/model.py.readout",
+     "sha256": "a02a62e2fee5cb25a333a5a2608a3d4bf422054f9c63d4c56436421e21b36c46"
+    },
+    {
+     "ref": "2026-12-06_d14/model.py.blockc",
+     "sha256": "038cc63bc9b1b270b5e91ee5a0922a2791be71d86bf0400737bbecfccba9c57a"
+    },
+    {
+     "ref": "2026-12-06_d14/model.py.blockb",
+     "sha256": "5839dae12329736367dc032349327ab5edea38a6d94200d3ebdd4ab522bfc61b"
+    },
+    {
+     "ref": "2026-12-06_d14/model.py.orig",
+     "sha256": "b8766dbbe7dfbe1b7f29ac45939933a2b29f6bdd7e56ef9da316b1e1ec04b497"
+    }
+   ]
+  },
+  "run_experiment.py": {
+   "sha256": "bfccdef0aaa8c42d62b567c93dbf70fcb96bb13ab7bfff89993811f89645f957",
+   "equivalent": [
+    {
+     "ref": "2026-12-06_d14/run_experiment.py.middle",
+     "sha256": "a00f21d49fdc64d546c5c1f40f60e0da3bf2ab1f4c95cfa7cd05c1654bea24bd"
+    }
+   ]
+  },
+  "training.py": {
+   "sha256": "af04325be6c99392a96622abde6886240d787e3cae8eb14ec59d7803df69af2a",
+   "equivalent": [
+    {
+     "ref": "2026-12-06_d14/training.py.k11",
+     "sha256": "ae349591965a813b46f902f97219e6819767297dc27e51839d8145736c563f03"
+    },
+    {
+     "ref": "2026-12-06_d14/training.py.n2",
+     "sha256": "31a5f76d2e3e9d5ccd2a571ca3984a8d4d6377a3615699069b91e3e541ec6119"
+    },
+    {
+     "ref": "2026-12-06_d14/training.py.n1",
+     "sha256": "52e4aa874cb5211fb043105d9b831b97855ce784ce1b77be100433157983c0dc"
+    },
+    {
+     "ref": "2026-12-06_d14/training.py.r01_r07",
+     "sha256": "d4581e636b02b63ff1f4e06b89141e320697808e4693026f3144593f462f85de"
+    },
+    {
+     "ref": "2026-12-06_d14/training.py.b25_c19",
+     "sha256": "0664506bcd0f0c15ce4279e06c76825fa982361ca659ca2d95c49303e1b48280"
+    },
+    {
+     "ref": "2026-12-06_d14/training.py.blockc",
+     "sha256": "d459e4abc20252a40760538cb7d1e7b1d8527da93502b8673593125e917c28a2"
+    },
+    {
+     "ref": "2026-12-06_d14/training.py.blockb",
+     "sha256": "98667ae8b452e7a784e7b5213d5d557026d5c0db1daa2038f9748899c5dee83f"
+    },
+    {
+     "ref": "2026-12-06_d14/training.py.middle",
+     "sha256": "312697726b98b03b5dff763a8892a0383beab1022adccf1c8155bce733870383"
+    }
+   ]
+  }
+ }
+}

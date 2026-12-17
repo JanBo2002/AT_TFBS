@@ -1,0 +1,83 @@
+{
+  "id": "2026-11-17_c01_c13_original",
+  "state": "Original-/Middle-Stand",
+  "statement": "model.py mit Bottleneck-Varianten und Query-Readout rechnet f\u00fcr jede Config, die im Original-/Middle-Stand lief, bit-gleich; neu sind nur Optionen, die eine Config ausdr\u00fccklich setzen muss (bottleneck_layout, positional_encoding, attention_window, metaformer_kernel, metaformer_dilated, ffn, query_readout). Zul\u00e4ssig sind alle Mischungen der aktuellen Fassungen mit den hier genannten fr\u00fcheren Fassungen.",
+  "evidence": "Regressionstest des Installers (alle Configs bit-gleich), 17.11.2026.",
+  "files": {
+    "data.py": {
+      "sha256": "65a3a303e2a466cddac3318b65aff75c8d5e1f16ac89d04790477871b9f0f177",
+      "equivalent": [
+        {
+          "sha256": "6c0fa250a7d28908dbef8e9bfb2a635c4881d5fe33fa09865e23827ae322787e",
+          "ref": "2026-11-17_c01_c13/data.py.blockc",
+          "version": "blockc"
+        },
+        {
+          "sha256": "bab35d9093c9b3a6a69a0173105f6f42f7a7e88eeb5565ca997924738839a999",
+          "ref": "2026-11-17_c01_c13/data.py.pwmsplit",
+          "version": "pwmsplit"
+        },
+        {
+          "sha256": "51265f5843b7d7d827d7a0385bbfe00eee6323383a69da7fd6058073faf7ae7a",
+          "ref": "2026-11-17_c01_c13/data.py.blockb",
+          "version": "blockb"
+        },
+        {
+          "sha256": "1bae52b69c2d3a05bdb7b8098898ce0847c7fb967e34f31bdb48e326d0e2df50",
+          "ref": "2026-11-17_c01_c13/data.py.orig",
+          "version": "orig"
+        }
+      ]
+    },
+    "model.py": {
+      "sha256": "cae84dffaa1ea947123e8ad9123b7f51601ce4d3adfdbbdddae31c78444dfce3",
+      "equivalent": [
+        {
+          "sha256": "a02a62e2fee5cb25a333a5a2608a3d4bf422054f9c63d4c56436421e21b36c46",
+          "ref": "2026-11-17_c01_c13/model.py.readout",
+          "version": "readout"
+        },
+        {
+          "sha256": "038cc63bc9b1b270b5e91ee5a0922a2791be71d86bf0400737bbecfccba9c57a",
+          "ref": "2026-11-17_c01_c13/model.py.blockc",
+          "version": "blockc"
+        },
+        {
+          "sha256": "5839dae12329736367dc032349327ab5edea38a6d94200d3ebdd4ab522bfc61b",
+          "ref": "2026-11-17_c01_c13/model.py.blockb",
+          "version": "blockb"
+        },
+        {
+          "sha256": "b8766dbbe7dfbe1b7f29ac45939933a2b29f6bdd7e56ef9da316b1e1ec04b497",
+          "ref": "2026-11-17_c01_c13/model.py.orig",
+          "version": "orig"
+        }
+      ]
+    },
+    "training.py": {
+      "sha256": "d459e4abc20252a40760538cb7d1e7b1d8527da93502b8673593125e917c28a2",
+      "equivalent": [
+        {
+          "sha256": "98667ae8b452e7a784e7b5213d5d557026d5c0db1daa2038f9748899c5dee83f",
+          "ref": "2026-11-17_c01_c13/training.py.blockb",
+          "version": "blockb"
+        },
+        {
+          "sha256": "312697726b98b03b5dff763a8892a0383beab1022adccf1c8155bce733870383",
+          "ref": "2026-11-17_c01_c13/training.py.middle",
+          "version": "middle"
+        }
+      ]
+    },
+    "run_experiment.py": {
+      "sha256": "bfccdef0aaa8c42d62b567c93dbf70fcb96bb13ab7bfff89993811f89645f957",
+      "equivalent": [
+        {
+          "sha256": "a00f21d49fdc64d546c5c1f40f60e0da3bf2ab1f4c95cfa7cd05c1654bea24bd",
+          "ref": "2026-11-17_c01_c13/run_experiment.py.middle",
+          "version": "middle"
+        }
+      ]
+    }
+  }
+}

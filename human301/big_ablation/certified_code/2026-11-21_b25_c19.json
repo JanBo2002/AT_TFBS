@@ -1,0 +1,93 @@
+{
+  "id": "2026-11-21_b25_c19",
+  "state": "C14\u2013C17-, C01\u2013C13-, Readout-, Block-C- (auch mit Split-Pr\u00fcfsummen), Block-B-, PWM-Split- bzw. A30-Stand",
+  "statement": "model.py mit Fenster-SE, Encoder-SE, Max-Readout, RoPE und drei Pooling-Stufen rechnet f\u00fcr jede Config, die im C14\u2013C17-, C01\u2013C13-, Readout-, Block-C- (auch mit Split-Pr\u00fcfsummen), Block-B-, PWM-Split- bzw. A30-Stand lief, bit-gleich; neu sind nur Optionen, die eine Config ausdr\u00fccklich setzen muss (se_window, se_stages, center-max-<r>, positional_encoding rope, pooling_stages 3). Zul\u00e4ssig sind alle Mischungen der aktuellen Fassungen mit den hier genannten fr\u00fcheren Fassungen.",
+  "evidence": "Regressionstest des Installers (alle Configs bit-gleich), 21.11.2026.",
+  "files": {
+    "data.py": {
+      "sha256": "65a3a303e2a466cddac3318b65aff75c8d5e1f16ac89d04790477871b9f0f177",
+      "equivalent": [
+        {
+          "sha256": "6c0fa250a7d28908dbef8e9bfb2a635c4881d5fe33fa09865e23827ae322787e",
+          "ref": "2026-11-21_b25_c19/data.py.blockc",
+          "version": "blockc"
+        },
+        {
+          "sha256": "bab35d9093c9b3a6a69a0173105f6f42f7a7e88eeb5565ca997924738839a999",
+          "ref": "2026-11-21_b25_c19/data.py.pwmsplit",
+          "version": "pwmsplit"
+        },
+        {
+          "sha256": "51265f5843b7d7d827d7a0385bbfe00eee6323383a69da7fd6058073faf7ae7a",
+          "ref": "2026-11-21_b25_c19/data.py.blockb",
+          "version": "blockb"
+        }
+      ]
+    },
+    "model.py": {
+      "sha256": "8ebae44a6c43dcfd4c4fd01d6fff2113a94e4f6b7dfa806d3edfa2ba0e5b1eb2",
+      "equivalent": [
+        {
+          "sha256": "c844ecd05ae8efcd9c6672a6eb30641c8d4d38febd77855dac3f24b68d0603b6",
+          "ref": "2026-11-21_b25_c19/model.py.c14_c17",
+          "version": "c14_c17"
+        },
+        {
+          "sha256": "cae84dffaa1ea947123e8ad9123b7f51601ce4d3adfdbbdddae31c78444dfce3",
+          "ref": "2026-11-21_b25_c19/model.py.c01_c13",
+          "version": "c01_c13"
+        },
+        {
+          "sha256": "a02a62e2fee5cb25a333a5a2608a3d4bf422054f9c63d4c56436421e21b36c46",
+          "ref": "2026-11-21_b25_c19/model.py.readout",
+          "version": "readout"
+        },
+        {
+          "sha256": "038cc63bc9b1b270b5e91ee5a0922a2791be71d86bf0400737bbecfccba9c57a",
+          "ref": "2026-11-21_b25_c19/model.py.blockc",
+          "version": "blockc"
+        },
+        {
+          "sha256": "5839dae12329736367dc032349327ab5edea38a6d94200d3ebdd4ab522bfc61b",
+          "ref": "2026-11-21_b25_c19/model.py.blockb",
+          "version": "blockb"
+        },
+        {
+          "sha256": "77c6008e4aded24c12bb171a1667e75fbf2b6a68bd802fc3ecd39db521f64aa6",
+          "ref": "2026-11-21_b25_c19/model.py.a30",
+          "version": "a30"
+        }
+      ]
+    },
+    "training.py": {
+      "sha256": "0664506bcd0f0c15ce4279e06c76825fa982361ca659ca2d95c49303e1b48280",
+      "equivalent": [
+        {
+          "sha256": "d459e4abc20252a40760538cb7d1e7b1d8527da93502b8673593125e917c28a2",
+          "ref": "2026-11-21_b25_c19/training.py.blockc",
+          "version": "blockc"
+        },
+        {
+          "sha256": "98667ae8b452e7a784e7b5213d5d557026d5c0db1daa2038f9748899c5dee83f",
+          "ref": "2026-11-21_b25_c19/training.py.blockb",
+          "version": "blockb"
+        },
+        {
+          "sha256": "587304d527c7549ee18e5704f9daff06d6f0dd8e88713c3f7885598e16e2a8d3",
+          "ref": "2026-11-21_b25_c19/training.py.a30",
+          "version": "a30"
+        }
+      ]
+    },
+    "run_experiment.py": {
+      "sha256": "bfccdef0aaa8c42d62b567c93dbf70fcb96bb13ab7bfff89993811f89645f957",
+      "equivalent": [
+        {
+          "sha256": "a00f21d49fdc64d546c5c1f40f60e0da3bf2ab1f4c95cfa7cd05c1654bea24bd",
+          "ref": "2026-11-21_b25_c19/run_experiment.py.middle",
+          "version": "middle"
+        }
+      ]
+    }
+  }
+}

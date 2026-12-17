@@ -1,0 +1,63 @@
+{
+ "id": "2026-12-06_d14_original_k21",
+ "state": "Original-/Middle-Stand, nach dem K21-Update",
+ "statement": "K21-Update: data.py 5.10.0-typed-mining und training.py 5.17.0-typed-mining können Hard-Negative-Mining je Negativtyp bei negative_mix (K21) und werten EMA-Varianten bei negative_variant mit denselben vier Auswertungen aus wie das Hauptmodell (<Variante>, <Variante>_nur_random, _nur_aliens, _nur_shades; K20, K21). Für jede Config, die keine dieser beiden Kombinationen nutzt, rechnen sie bit-gleich zu den hier genannten früheren Fassungen (globales Mining wie K15/K18, EMA wie K11-K19, Typen ohne Mining wie N1/N6, alle Negativen wie N2/N3); beide Kombinationen brachen vorher mit ValueError ab. Zulässig sind alle Mischungen der aktuellen Fassungen mit den hier genannten früheren. Übernommen aus 2026-12-06_d14_original.json: training.py D14 rechnet für jede Config, die im Original-/Middle-Stand, im N1-, N1b-, N2-, K11- oder D17c-Stand lief, bit-gleich. Neu ist nur fitting.params.checkpoint_extra_objectives (val_loss, val_auroc: die Epoche mit dem kleinsten Val-Loss bzw. der größten Val-AUROC bis zum Stopp, als eigene Auswertungen ckpt_val_loss/ckpt_val_auroc mit eigener Schwelle; liest nur mit) sowie SCRIPT_VERSION. Zulässig sind alle Mischungen der aktuellen Fassungen mit den hier genannten früheren.",
+ "evidence": "Testwelt 2026-12-09: Sampler alt = neu (Typen ohne Mining, globales Mining, alle Negativen); Kleinläufe alt = neu (Gewichte, Vorhersagen, Testmetriken, Verlauf ohne Zeiten) für den Weg von K18 ohne und mit EMA, N6 und N3; Typ-Mining mit festen Anteilen je Batch; Läufe wie K20 und K21 mit EMA und 16 Auswertungen je Testsatz; Sampler-Regression des Installers beim Einspielen. Früher: Regressionstest des Installers (alle Configs: Modell bit-gleich, Datenfabrik, aufgelöste Trainingsargumente, Sampler-Batches und Parameter gleich), Ende-zu-Ende in der Testwelt (alter gegen neuer Code: 01-, D07-, K11-, K14- und D24-Kopien mit gleichen Gewichten, Verläufen und Vorhersagen; D14-Kopie mit gleichem Trainings-Loss und gleicher Standard-Auswertung wie die 01-Kopie), 06.12.2026.",
+ "files": {
+  "data.py": {
+   "sha256": "4b59b01525be6aeff388af707fbb55922bd7df377300717e3ca2c04c92125035",
+   "equivalent": [
+    {
+     "ref": "2026-12-09_k21/data.py.vorher",
+     "sha256": "3355e3fc6e3e0528c534013e3f52f997a622e966ff5dfdf76e8f7d8303545be9"
+    },
+    {
+     "ref": "2026-12-06_d14/data.py.n1b",
+     "sha256": "a7cd69b61f49c4a11704c6342844ecf8940d65745ae0dfe55743fd007f6ebb29"
+    },
+    {
+     "ref": "2026-12-06_d14/data.py.n1",
+     "sha256": "d7bf543111e7040cc1f7dade5ebc3f2e515ada9456c7af22df008f2b7c4f63ce"
+    },
+    {
+     "ref": "2026-12-06_d14/data.py.r01_r07",
+     "sha256": "65a3a303e2a466cddac3318b65aff75c8d5e1f16ac89d04790477871b9f0f177"
+    },
+    {
+     "ref": "2026-12-06_d14/data.py.blockc",
+     "sha256": "6c0fa250a7d28908dbef8e9bfb2a635c4881d5fe33fa09865e23827ae322787e"
+    },
+    {
+     "ref": "2026-12-06_d14/data.py.pwmsplit",
+     "sha256": "bab35d9093c9b3a6a69a0173105f6f42f7a7e88eeb5565ca997924738839a999"
+    },
+    {
+     "ref": "2026-12-06_d14/data.py.blockb",
+     "sha256": "51265f5843b7d7d827d7a0385bbfe00eee6323383a69da7fd6058073faf7ae7a"
+    },
+    {
+     "ref": "2026-12-06_d14/data.py.orig",
+     "sha256": "1bae52b69c2d3a05bdb7b8098898ce0847c7fb967e34f31bdb48e326d0e2df50"
+    }
+   ]
+  },
+  "run_experiment.py": {
+   "sha256": "bfccdef0aaa8c42d62b567c93dbf70fcb96bb13ab7bfff89993811f89645f957",
+   "equivalent": [
+    {
+     "ref": "2026-12-06_d14/run_experiment.py.middle",
+     "sha256": "a00f21d49fdc64d546c5c1f40f60e0da3bf2ab1f4c95cfa7cd05c1654bea24bd"
+    }
+   ]
+  },
+  "training.py": {
+   "sha256": "c9379192bca45d7af38a4a55e17aeb4f7ff2f2de6983cb904f0e191279e33af7",
+   "equivalent": [
+    {
+     "ref": "2026-12-09_k21/training.py.vorher",
+     "sha256": "bb3d71c374f13d2a31fb949b539bd1d2fcc3b8eb45c2f7a1ced7d269735c18b2"
+    }
+   ]
+  }
+ }
+}
