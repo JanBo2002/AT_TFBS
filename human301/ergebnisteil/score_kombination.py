@@ -24,7 +24,8 @@ import motif_mutation as MM          # noqa: E402
 AUSGABE = Path(os.environ.get("SCORE_KOMBINATION_AUSGABE", HIER / "score_kombination")).resolve()
 DEFINITIONEN = HIER / "configs"
 SKRIPT_VERSION = "1"
-TOLERANZ_AUPRC = 0.001               # eigene AUPRC gegen die Ergebnis-CSV
+TOLERANZ_AUPRC = 0.001               # eigene AUPRC gegen die Ergebnis-CSV, untere Schranke
+TOLERANZ_JE_POSITIV = 0.0            # 0 = feste Grenze; sonst zusaetzlich FAKTOR/Positive, weil ein verrutschtes Positiv die AP um rund 1/Positive bewegt
 TOLERANZ_PROJEKT = 1e-5              # eigene Rechnung gegen classification_forward des Projekts (erster Batch)
 AUSWERTUNGEN = ("standard", "nur_random")     # standard: alle Negativen; nur_random: Positive und Random-Negative
 VARIANTEN = ("rang", "z")
@@ -246,6 +247,13 @@ def vorhersagen_lesen(pfad: Path):
             np.array(typ, dtype=str) if i_t is not None else None)
 
 
+def auprc_grenze(n_positive: int, faktor: float) -> float:
+    """Zulaessige AUPRC-Abweichung: fest, oder bei faktor > 0 zusaetzlich faktor/Positive."""
+    if faktor <= 0.0 or n_positive <= 0:
+        return TOLERANZ_AUPRC
+    return max(TOLERANZ_AUPRC, faktor / float(n_positive))
+
+
 def auswertungsmaske(typ, auswertung: str):
     import numpy as np
     return np.ones(typ.size, dtype=bool) if auswertung == "standard" else typ <= 1
@@ -360,6 +368,7 @@ def scores_rechnen(config: dict, tf: str, train: str, seq: str, seed: int, ts: d
         y = ts["labels"][maske]
         eintrag = {"auprc": float(average_precision_score(y, logit[maske])), "n": int(maske.sum()), "n_positive": int(y.sum()),
                    "auprc_ergebnis_csv": None, "abweichung": None, "evaluation_id_ergebnis_csv": None}
+        eintrag["toleranz"] = auprc_grenze(eintrag["n_positive"], getattr(args, "auprc_toleranz_je_positiv", 0.0))
         csv_id = csv_ids[ausw]
         if csv_id is not None:
             z = zeilen[(tf, train, seq, csv_id)]
@@ -367,9 +376,10 @@ def scores_rechnen(config: dict, tf: str, train: str, seq: str, seed: int, ts: d
             eintrag.update(auprc_ergebnis_csv=wert, abweichung=abs(eintrag["auprc"] - wert), evaluation_id_ergebnis_csv=csv_id)
             if z.get("sample_count") not in (None, "") and int(float(z["sample_count"])) != eintrag["n"]:
                 raise Fehler(f"{wo} {ausw}: {eintrag['n']} Sequenzen, die Ergebnis-CSV nennt {z['sample_count']}")
-            if not eintrag["abweichung"] <= TOLERANZ_AUPRC:
+            if not eintrag["abweichung"] <= eintrag["toleranz"]:
                 raise Fehler(f"{wo} {ausw}: AUPRC {eintrag['auprc']:.6f} trifft die Ergebnis-CSV nicht ({wert:.6f}, "
-                             f"Abweichung {eintrag['abweichung']:.6f} über {TOLERANZ_AUPRC})")
+                             f"Abweichung {eintrag['abweichung']:.6f} über {eintrag['toleranz']:.6f} "
+                             f"bei {eintrag['n_positive']} Positiven)")
         kontrolle[ausw] = eintrag
     schreibe_npz(ziel, logit=logit, logit_ansichten_mittel=roh)
     schreibe_json(ziel.with_suffix(".json"), dict(
@@ -851,6 +861,8 @@ def main() -> int:
     parser.add_argument("--assays", type=liste, default=list(ASSAYS), help="Trainings-Assays der Modelle")
     parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     parser.add_argument("--batch-size", type=int, default=1024)
+    parser.add_argument("--auprc-toleranz-je-positiv", type=float, default=TOLERANZ_JE_POSITIV,
+                        help="0 = feste Grenze wie bisher; sonst Grenze max(%(default)s, FAKTOR/Positive)")
     parser.add_argument("--zip-name", default="score_kombination_ergebnisse")
     parser.add_argument("--nur-kombinieren", action="store_true", help="keine Inferenz: nur aus gespeicherten Scores rechnen")
     parser.add_argument("--nur-zusammenfassen", action="store_true", help="nichts rechnen: Sammeltabellen und Zip aus dem, was da ist")
