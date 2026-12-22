@@ -1,0 +1,101 @@
+{
+  "schema_version": "1.0",
+  "name": "K30_K22_crop128_middle",
+  "description": "As K22_K20_no_shades_middle, but with 128-bp input crops instead of 256 bp (32 bottleneck tokens of 4 bp instead of 64). train_shift_max stays 23. At 256 bp the window edge cuts this range to the crop starts 0..45 (46 starts, summit +22..-23 bp from the read centre); at 128 bp nothing is cut, so the training crop starts are 63..109 (47 starts instead of 46, summit +23..-23 bp). Validation and test use eval_crops 'range' (first, two middle and last start of the training range, both strands; at 256 bp and shift 23 this is exactly multi, 0/22/23/45): crops 63/86/87/109, summit distances +23/0/-1/-23 bp. Deviation from K22: 47 instead of 46 training crop starts, and one crop start of validation and test lies at +23 instead of +22 bp, i.e. two of the eight views (both strands). Everything else as K22 (all random and all aliens negatives per epoch, no shades; readout center-logsumexp-16 at the crop centre; EMA; deep supervision; learning rate; evaluations). Compared with K22 on nur_random and on all negatives. Middle TF profile.",
+  "reference": "K22_K20_no_shades_middle",
+  "workflow": {
+    "factory": "training:supervised",
+    "params": {}
+  },
+  "data": {
+    "factory": "data:human301",
+    "params": {
+      "negative_variant": "ras"
+    }
+  },
+  "predictor": {
+    "factory": "model:maa",
+    "params": {
+      "sequence_length": 128,
+      "embed_channels": 128,
+      "encoder_channels": [
+        80,
+        96,
+        128
+      ],
+      "bottleneck_length": 32,
+      "motif_kernels": [
+        3,
+        6,
+        9,
+        12
+      ],
+      "transformer_heads": 4,
+      "transformer_ffn": 256,
+      "dropout": 0.1,
+      "activation": "relu",
+      "classification_readout": "center-logsumexp-16",
+      "regression_nonnegative": true,
+      "channel_dropout": 0.2,
+      "se_blocks": true,
+      "se_pool": "mean",
+      "se_reduction": 4,
+      "deep_supervision_weight": 0.3
+    }
+  },
+  "fitting": {
+    "factory": "training:baseline",
+    "params": {
+      "epochs": 100,
+      "num_workers": 4,
+      "eval_batch_size": 128,
+      "hard_negative_fraction": 0,
+      "hard_negative_start_epoch": 6,
+      "hard_negative_refresh": 5,
+      "learning_rate": 0.0003,
+      "min_learning_rate": 1e-06,
+      "weight_decay": 0.0001,
+      "adam_beta1": 0.9,
+      "adam_beta2": 0.999,
+      "adam_eps": 1e-08,
+      "gradient_clip": 1,
+      "patience": 10,
+      "min_delta": 0.0001,
+      "min_checkpoint_epoch": 1,
+      "amp": true,
+      "reverse_complement_probability": 0.5,
+      "checkpoint_objective": "auto",
+      "threshold_strategy": "val-mcc",
+      "classification_threshold": 0.5,
+      "ema_epochs": 2,
+      "negatives_per_epoch": "all",
+      "positives_per_batch": 8,
+      "train_negative_types": [
+        "random",
+        "aliens"
+      ],
+      "eval_crops": "range"
+    }
+  },
+  "inference": {
+    "factory": "training:fixed_views",
+    "params": {
+      "eval_crops": "range",
+      "eval_rc": true,
+      "negative_variant": "ras"
+    }
+  },
+  "analyses": [],
+  "seeds": [
+    13
+  ],
+  "train_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "test_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "task_profile": "middle"
+}
