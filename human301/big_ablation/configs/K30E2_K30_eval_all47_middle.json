@@ -1,0 +1,79 @@
+{
+  "schema_version": "1.0",
+  "name": "K30E2_K30_eval_all47_middle",
+  "description": "Evaluation only, no training: the checkpoints of K30_K22_crop128_middle (seed 13) are reused unchanged. Test with all crop starts of the training range 63..109 on both strands (47 starts, 94 views) instead of the four starts 63/86/87/109 (8 views), as A35 does for 01 at 256 bp. The built-in mode 'all' is defined for 256-bp crops only, so the starts come from ergebnisteil/ansichten_auswertung.py (inference factory ansichten_auswertung:fixed_views_alle), which also copies the checkpoint of K30 without EMA that reuse_checkpoint leaves out; big_ablation is unchanged. The classification threshold stays the one of the validation of K30 (crops 63/86/87/109), as for A35 and R05; AUPRC and AUROC do not depend on it. Evaluations as K30 (standard, nur_random, nur_aliens, nur_shades, and the same four without EMA). Middle TF profile.",
+  "reference": "K30_K22_crop128_middle",
+  "workflow": {
+    "factory": "training:supervised",
+    "params": {}
+  },
+  "data": {
+    "factory": "data:human301",
+    "params": {
+      "negative_variant": "ras"
+    }
+  },
+  "predictor": {
+    "factory": "model:maa",
+    "params": {
+      "sequence_length": 128,
+      "embed_channels": 128,
+      "encoder_channels": [
+        80,
+        96,
+        128
+      ],
+      "bottleneck_length": 32,
+      "motif_kernels": [
+        3,
+        6,
+        9,
+        12
+      ],
+      "transformer_heads": 4,
+      "transformer_ffn": 256,
+      "dropout": 0.1,
+      "activation": "relu",
+      "classification_readout": "center-logsumexp-16",
+      "regression_nonnegative": true,
+      "channel_dropout": 0.2,
+      "se_blocks": true,
+      "se_pool": "mean",
+      "se_reduction": 4,
+      "deep_supervision_weight": 0.3
+    }
+  },
+  "fitting": {
+    "factory": "training:reuse_checkpoint",
+    "params": {
+      "source_config": "K30_K22_crop128_middle"
+    }
+  },
+  "inference": {
+    "factory": "ansichten_auswertung:fixed_views_alle",
+    "params": {
+      "eval_crops": "range",
+      "eval_rc": true,
+      "negative_variant": "ras",
+      "allow_crop_mode_change": true,
+      "expected_crop_range": [
+        63,
+        109
+      ],
+      "expected_views": 94
+    }
+  },
+  "analyses": [],
+  "seeds": [
+    13
+  ],
+  "train_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "test_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "task_profile": "middle"
+}

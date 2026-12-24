@@ -1,0 +1,82 @@
+{
+  "schema_version": "1.0",
+  "name": "K30E1_K30_eval_range8_middle",
+  "description": "Evaluation only, no training: the checkpoints of K30_K22_crop128_middle (seed 13) are reused unchanged. Test with eval_crops 'range' and eval_shift_max 8 instead of 23, i.e. crop starts 78/86/87/94 instead of 63/86/87/109 (summit +8/0/-1/-8 bp from the read centre instead of +23/0/-1/-23 bp), both strands, still 8 views. The classification threshold stays the one of the validation of K30 (crops 63/86/87/109), as for A35 and R05; AUPRC and AUROC do not depend on it. Evaluations as K30 (standard, nur_random, nur_aliens, nur_shades, and the same four without EMA). reuse_checkpoint copies the main checkpoint only while fixed_views also evaluates the checkpoint without EMA, so the inference factory ansichten_auswertung:fixed_views_quelle (ergebnisteil/ansichten_auswertung.py) first copies that second checkpoint of K30 and then calls the unchanged fixed_views; big_ablation is unchanged. Middle TF profile.",
+  "reference": "K30_K22_crop128_middle",
+  "workflow": {
+    "factory": "training:supervised",
+    "params": {}
+  },
+  "data": {
+    "factory": "data:human301",
+    "params": {
+      "negative_variant": "ras"
+    }
+  },
+  "predictor": {
+    "factory": "model:maa",
+    "params": {
+      "sequence_length": 128,
+      "embed_channels": 128,
+      "encoder_channels": [
+        80,
+        96,
+        128
+      ],
+      "bottleneck_length": 32,
+      "motif_kernels": [
+        3,
+        6,
+        9,
+        12
+      ],
+      "transformer_heads": 4,
+      "transformer_ffn": 256,
+      "dropout": 0.1,
+      "activation": "relu",
+      "classification_readout": "center-logsumexp-16",
+      "regression_nonnegative": true,
+      "channel_dropout": 0.2,
+      "se_blocks": true,
+      "se_pool": "mean",
+      "se_reduction": 4,
+      "deep_supervision_weight": 0.3
+    }
+  },
+  "fitting": {
+    "factory": "training:reuse_checkpoint",
+    "params": {
+      "source_config": "K30_K22_crop128_middle"
+    }
+  },
+  "inference": {
+    "factory": "ansichten_auswertung:fixed_views_quelle",
+    "params": {
+      "eval_crops": "range",
+      "eval_rc": true,
+      "negative_variant": "ras",
+      "eval_shift_max": 8,
+      "allow_crop_mode_change": true,
+      "expected_crop_starts": [
+        78,
+        86,
+        87,
+        94
+      ],
+      "expected_views": 8
+    }
+  },
+  "analyses": [],
+  "seeds": [
+    13
+  ],
+  "train_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "test_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "task_profile": "middle"
+}
