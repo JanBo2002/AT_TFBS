@@ -1,0 +1,99 @@
+{
+  "schema_version": "1.0",
+  "name": "S01_K18_enc64_TT_dw2_middle",
+  "description": "As K18_K15_deep_supervision0p3_middle, a lean model with three changes: (1) encoder_channels [80, 96, 128] -> [64, 64, 64] (as B10_encoder_64_64_64_middle; the bottleneck is thereby 64 instead of 128 channels wide); (2) bottleneck_layout MMTTM -> TT (as C03_transformer_only_middle); (3) in every encoder stage the second convolution is depthwise (groups = channels, kernel 5) and the first stays a full convolution: the pattern of B29_encoder_depthwise_middle, 3 of 6 encoder convolutions. With the widths 64/64/64 the option encoder_depthwise of big_ablation would also group the first convolution of stages 2 and 3 (5 of 6), so (3) is implemented by ergebnisteil/encoder_dw2.py (predictor factory encoder_dw2:maa_dw2, switch encoder_depthwise_second; encoder_depthwise stays false). big_ablation is unchanged; the module changes nothing but the grouping of these three convolutions, and the same factory builds the model in training, in evaluation and whenever a checkpoint is loaded. 526,390 trainable parameters (K18: 1,254,542). Training, validation and evaluations as K18. Middle TF profile, seed 13.",
+  "reference": "K18_K15_deep_supervision0p3_middle",
+  "workflow": {
+    "factory": "training:supervised",
+    "params": {}
+  },
+  "data": {
+    "factory": "data:human301",
+    "params": {}
+  },
+  "predictor": {
+    "factory": "encoder_dw2:maa_dw2",
+    "params": {
+      "sequence_length": 256,
+      "embed_channels": 128,
+      "encoder_channels": [
+        64,
+        64,
+        64
+      ],
+      "bottleneck_length": 64,
+      "motif_kernels": [
+        3,
+        6,
+        9,
+        12
+      ],
+      "transformer_heads": 4,
+      "transformer_ffn": 256,
+      "dropout": 0.1,
+      "activation": "relu",
+      "classification_readout": "center-logsumexp-16",
+      "regression_nonnegative": true,
+      "channel_dropout": 0.2,
+      "se_blocks": true,
+      "se_pool": "mean",
+      "se_reduction": 4,
+      "deep_supervision_weight": 0.3,
+      "bottleneck_layout": "TT",
+      "encoder_depthwise_second": true
+    }
+  },
+  "fitting": {
+    "factory": "training:baseline",
+    "params": {
+      "epochs": 100,
+      "batch_size": 88,
+      "num_workers": 4,
+      "eval_batch_size": 128,
+      "negatives_per_positive": 10,
+      "hard_negative_fraction": 0.25,
+      "hard_negative_start_epoch": 6,
+      "hard_negative_refresh": 5,
+      "learning_rate": 0.0003,
+      "min_learning_rate": 1e-06,
+      "weight_decay": 0.0001,
+      "adam_beta1": 0.9,
+      "adam_beta2": 0.999,
+      "adam_eps": 1e-08,
+      "gradient_clip": 1,
+      "patience": 10,
+      "min_delta": 0.0001,
+      "min_checkpoint_epoch": 1,
+      "amp": true,
+      "reverse_complement_probability": 0.5,
+      "checkpoint_objective": "auto",
+      "threshold_strategy": "val-mcc",
+      "classification_threshold": 0.5,
+      "ema_epochs": 2,
+      "ema_extra_epochs": [
+        1,
+        4
+      ]
+    }
+  },
+  "inference": {
+    "factory": "training:fixed_views",
+    "params": {
+      "eval_crops": "multi",
+      "eval_rc": true
+    }
+  },
+  "analyses": [],
+  "seeds": [
+    13
+  ],
+  "train_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "test_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "task_profile": "middle"
+}
