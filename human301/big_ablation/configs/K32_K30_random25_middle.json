@@ -1,0 +1,103 @@
+{
+  "schema_version": "1.0",
+  "name": "K32_K30_random25_middle",
+  "description": "As K30_K22_crop128_middle, but the random negatives are limited to 25 per positive and epoch (before: all random negatives of the training split in every epoch). They are drawn cyclically without replacement from the whole random pool (CyclicNegativePool, seed + 71): every random negative is used once before any is used again. Aliens as in K30: all in every epoch; shades still left out. pos_weight and batches follow the rule of K30 (negatives per positive and epoch; 8 positives per batch, negatives dealt proportionally), so pos_weight = 25 + aliens per positive and the batches are smaller; steps per epoch unchanged. ema_epochs, epoch budget and learning rate unchanged; input 128 bp, training crop range, test views (63/86/87/109, both strands), validation and evaluations as K30. Implemented by ergebnisteil/random_je_positiv.py (fitting factory random_je_positiv:baseline_random_je_positiv); big_ablation is unchanged. Before the first epoch every run checks that without the limit the module draws bit for bit the batches of the sampler of K30 and that positives, aliens and steps per epoch equal those of the K30 run of the same TF and assay (compare_config); every epoch is checked for exactly 25 random negatives per positive. Aim: CHS->GHTS. Middle TF profile, seed 13.",
+  "reference": "K30_K22_crop128_middle",
+  "workflow": {
+    "factory": "training:supervised",
+    "params": {}
+  },
+  "data": {
+    "factory": "data:human301",
+    "params": {
+      "negative_variant": "ras"
+    }
+  },
+  "predictor": {
+    "factory": "model:maa",
+    "params": {
+      "sequence_length": 128,
+      "embed_channels": 128,
+      "encoder_channels": [
+        80,
+        96,
+        128
+      ],
+      "bottleneck_length": 32,
+      "motif_kernels": [
+        3,
+        6,
+        9,
+        12
+      ],
+      "transformer_heads": 4,
+      "transformer_ffn": 256,
+      "dropout": 0.1,
+      "activation": "relu",
+      "classification_readout": "center-logsumexp-16",
+      "regression_nonnegative": true,
+      "channel_dropout": 0.2,
+      "se_blocks": true,
+      "se_pool": "mean",
+      "se_reduction": 4,
+      "deep_supervision_weight": 0.3
+    }
+  },
+  "fitting": {
+    "factory": "random_je_positiv:baseline_random_je_positiv",
+    "params": {
+      "epochs": 100,
+      "num_workers": 4,
+      "eval_batch_size": 128,
+      "hard_negative_fraction": 0,
+      "hard_negative_start_epoch": 6,
+      "hard_negative_refresh": 5,
+      "learning_rate": 0.0003,
+      "min_learning_rate": 1e-06,
+      "weight_decay": 0.0001,
+      "adam_beta1": 0.9,
+      "adam_beta2": 0.999,
+      "adam_eps": 1e-08,
+      "gradient_clip": 1,
+      "patience": 10,
+      "min_delta": 0.0001,
+      "min_checkpoint_epoch": 1,
+      "amp": true,
+      "reverse_complement_probability": 0.5,
+      "checkpoint_objective": "auto",
+      "threshold_strategy": "val-mcc",
+      "classification_threshold": 0.5,
+      "ema_epochs": 2,
+      "negatives_per_epoch": "all",
+      "positives_per_batch": 8,
+      "train_negative_types": [
+        "random",
+        "aliens"
+      ],
+      "eval_crops": "range",
+      "random_per_positive": 25,
+      "compare_config": "K30_K22_crop128_middle"
+    }
+  },
+  "inference": {
+    "factory": "training:fixed_views",
+    "params": {
+      "eval_crops": "range",
+      "eval_rc": true,
+      "negative_variant": "ras"
+    }
+  },
+  "analyses": [],
+  "seeds": [
+    13
+  ],
+  "train_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "test_assays": [
+    "CHIP",
+    "GHTS"
+  ],
+  "task_profile": "middle"
+}
